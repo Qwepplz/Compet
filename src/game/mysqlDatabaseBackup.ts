@@ -92,7 +92,9 @@ export class MysqlDatabaseBackup {
       throw error;
     });
     for (const entry of entries) {
-      if (entry.startsWith(`${matchId}.sql.`) && entry.endsWith(".partial")) {
+      if ((entry.startsWith(`${matchId}.sql.`) && entry.endsWith(".partial")) ||
+          (entry.startsWith(`${matchId}.before-rollback.`) && (entry.endsWith(".sql") || entry.endsWith(".partial") ||
+            entry.endsWith(".sql.state.json") || (entry.includes(".sql.state.json.") && entry.endsWith(".tmp"))))) {
         await rm(path.join(this.options.backupDir, entry), { force: true });
       }
     }
@@ -162,6 +164,8 @@ export class MysqlCliBackupProcess implements MysqlBackupProcess {
 
   async restore(database: MysqlDatabaseConfig, filePath: string): Promise<void> {
     const child = spawn(this.mysqlPath, [
+      "--skip-force",
+      "--skip-reconnect",
       "--default-character-set=utf8mb4",
       `--host=${database.host}`,
       `--port=${database.port}`,
@@ -172,10 +176,12 @@ export class MysqlCliBackupProcess implements MysqlBackupProcess {
       stdio: ["pipe", "ignore", "pipe"],
     });
 
-    await Promise.all([
-      pipeline(createReadStream(filePath), child.stdin),
+    const results = await Promise.allSettled([
       waitForProcess(child, "mysql", database.password),
+      pipeline(createReadStream(filePath), child.stdin),
     ]);
+    const failed = results.find(result => result.status === "rejected");
+    if (failed?.status === "rejected") throw failed.reason;
   }
 }
 

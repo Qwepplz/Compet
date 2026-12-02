@@ -61,13 +61,15 @@ type DemoFile = z.infer<typeof fileSchema>;
 const jobSchema = z.object({
   schemaVersion: z.literal(1), matchId: matchIdSchema, dev: z.boolean(), serverRoot: z.string().min(1),
   sourceDirectory: z.object({ dev: decimal, ino: decimal }), baseline: z.array(snapshotSchema),
-  stage: z.enum(["prepared", "attached", "frozen", "complete"]), owner: ownerSchema.optional(),
+  stage: z.enum(["prepared", "attached", "ready", "frozen", "complete"]), owner: ownerSchema.optional(),
+  deferDisposition: z.literal(true).optional(),
   disposition: z.enum(["keep", "delete"]).optional(),
   evidence: z.object({ normal: z.boolean(), reason: z.string().optional() }).optional(),
   files: z.array(fileSchema).optional(),
 }).strict();
 type DemoJob = z.infer<typeof jobSchema>;
-export type DemoSettlement = "kept" | "deleted" | "no_demo" | "unmanaged" | "blocked";
+export type DemoSettlement = "kept" | "deleted" | "no_demo" | "unmanaged" | "ready" | "blocked";
+export type DemoSettlementIntent = "pending" | "normal" | "abnormal" | "file_evidence";
 export type DemoDisposition = "keep" | "delete";
 export function decideDemoDisposition(dev: boolean, normal: boolean): DemoDisposition {
   if (typeof dev !== "boolean") throw new Error("demo_dev_invalid");
@@ -90,9 +92,13 @@ async function maybeStat(file: string) {
 export class MatchDemoLifecycle {
   private queue: Promise<unknown> = Promise.resolve();
   private failures: unknown[] = [];
-  private readonly retries = new Map<string, NodeJS.Timeout>();
+  private readonly retries = new Map<string, { timer: NodeJS.Timeout; intent?: DemoSettlementIntent }>();
   private readonly pendingSettlements = new Set<string>();
   private stopped = false;
+  private serviceStopping = false;
+  private activeArchive?: string;
+  private archiveStopTimer?: NodeJS.Timeout;
+  private archiveCancellation?: Promise<void>;
   private cancelled = false;
   private closing?: Promise<void>;
   constructor(private readonly options: MatchDemoLifecycleOptions) {
@@ -124,6 +130,7 @@ export class MatchDemoLifecycle {
     }
     const directory = await maybeStat(this.directory(job));
     if (!directory?.isDirectory() || directory.dev.toString() !== job.sourceDirectory.dev || directory.ino.toString() !== job.sourceDirectory.ino) throw new Error("demo_directory_conflict");
+    if (job.stage === "ready" && !job.files) throw new Error("demo_job_invalid");
     if ((job.stage === "frozen" || job.stage === "complete") && (!job.disposition || !job.files || !job.evidence)) throw new Error("demo_job_invalid");
     if (job.files?.some(file => !this.validName(file.name))) throw new Error("demo_job_invalid");
     const names = job.baseline.map(file => file.name);
@@ -161,7 +168,7 @@ export class MatchDemoLifecycle {
         previous.mtimeNs !== file.mtimeNs || previous.ctimeNs !== file.ctimeNs;
     });
   }
-  prepare(input: { matchId: string; dev: boolean }): Promise<void> {
+  prepare(input: { matchId: string; dev: boolean; deferDisposition?: true }): Promise<void> {
     return this.mutate(async () => {
       if (this.stopped) throw new Error("demo_lifecycle_closed");
       matchId(input.matchId); if (typeof input.dev !== "boolean") throw new Error("demo_dev_invalid");
@@ -169,13 +176,13 @@ export class MatchDemoLifecycle {
       if (await maybeStat(this.options.jobDirectory)) await this.sync(this.options.jobDirectory);
       for (const entry of await fs.readdir(this.options.jobDirectory).catch(error => { if (error.code === "ENOENT") return []; throw error; })) {
         if (!entry.endsWith(".json") || entry === input.matchId + ".json") continue;
-        const other = await this.read(entry.slice(0, -5));
-        if (other) throw new Error("demo_jobs_pending");
+        if (await this.read(entry.slice(0, -5))) throw new Error("demo_jobs_pending");
       }
       const existing = await this.read(input.matchId);
       if (existing) {
         if (existing.dev !== input.dev || existing.stage !== "prepared" || existing.owner) throw new Error("demo_job_conflict");
         if (this.changed(existing, await this.snapshot(this.directory(existing))).length) throw new Error("demo_owner_unconfirmed");
+        if (input.deferDisposition) existing.deferDisposition = true;
         await this.save(existing); return;
       }
       const directory = path.join(root, "csgo"), identity = await maybeStat(directory);
@@ -184,9 +191,33 @@ export class MatchDemoLifecycle {
       await assertPlainPath(this.options.jobDirectory);
       await fs.mkdir(this.options.jobDirectory, { recursive: true, mode: 0o700 });
       await this.save({ schemaVersion: 1, matchId: input.matchId, dev: input.dev, serverRoot: root,
-        sourceDirectory: { dev: identity.dev.toString(), ino: identity.ino.toString() }, baseline, stage: "prepared" });
+        sourceDirectory: { dev: identity.dev.toString(), ino: identity.ino.toString() }, baseline, stage: "prepared",
+        deferDisposition: input.deferDisposition });
     });
   }
+  discardUnlaunched(id: string): Promise<boolean> {
+    return this.mutate(async () => {
+      const job = await this.read(id);
+      if (!job) {
+        if (await maybeStat(this.options.jobDirectory)) await this.sync(this.options.jobDirectory);
+      } else {
+        if (this.stopped) throw new Error("demo_lifecycle_closed");
+        const discardRecorded = job.stage === "complete" && job.evidence?.reason === "unlaunched" && job.files?.length === 0;
+        if (!discardRecorded) {
+          if (job.owner || (job.stage !== "prepared" && job.stage !== "ready") ||
+              await this.options.probePrepared?.() !== "gone" ||
+              this.changed(job, await this.snapshot(this.directory(job))).length) return false;
+          job.disposition = "delete";
+          job.evidence = { normal: false, reason: "unlaunched" };
+          job.files = [];
+        }
+        await this.complete(job);
+      }
+      this.clearSettlementRetry(id);
+      return true;
+    });
+  }
+
   attachServer(id: string, owner: DemoOwner): Promise<void> {
     return this.mutate(async () => {
       if (this.stopped) throw new Error("demo_lifecycle_closed");
@@ -220,6 +251,14 @@ export class MatchDemoLifecycle {
         mtimeNs: before.mtimeNs.toString(), ctimeNs: before.ctimeNs.toString(), sha256: hash.digest("hex") };
     } finally { await handle.close(); }
   }
+  private async fingerprintCandidates(job: DemoJob, names: string[]): Promise<DemoFile[]> {
+    const files: DemoFile[] = [];
+    for (const name of names.sort()) {
+      files.push({ name, ...await this.fingerprint(path.join(this.directory(job), name)), state: "pending" });
+    }
+    return files;
+  }
+
   private sameFile(a: Omit<DemoFile, "name" | "state">, b: Omit<DemoFile, "name" | "state">): boolean {
     return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs && a.sha256 === b.sha256;
   }
@@ -229,7 +268,7 @@ export class MatchDemoLifecycle {
     try { await handle.sync(); } finally { await handle.close(); }
   }
   private async complete(job: DemoJob): Promise<void> {
-    if (this.cancelled) throw new Error("demo_archive_cancelled");
+    if (this.cancelled && (this.stopped || job.disposition === "keep")) throw new Error("demo_archive_cancelled");
     job.stage = "complete"; await this.save(job);
     try {
       await fs.unlink(this.jobFile(job.matchId)); await this.sync(this.options.jobDirectory);
@@ -238,9 +277,8 @@ export class MatchDemoLifecycle {
       throw error;
     }
   }
-  settle(id: string): Promise<DemoSettlement> {
-    this.pendingSettlements.add(id);
-    return this.mutate(async () => {
+  settle(id: string, intent?: DemoSettlementIntent): Promise<DemoSettlement> {
+    const settleJob = async (): Promise<DemoSettlement> => {
       try {
         const job = await this.read(id);
         if (!job) {
@@ -248,16 +286,33 @@ export class MatchDemoLifecycle {
           return "unmanaged";
         }
         if (this.stopped) throw new Error("demo_lifecycle_closed");
-        if (job.stage === "complete") { await this.complete(job); return job.files?.length ? job.disposition === "keep" ? "kept" : "deleted" : "no_demo"; }
+        const discard = intent === "abnormal";
+        const discardArchive = discard && job.disposition === "keep";
+        if (job.stage === "complete" && !discardArchive && intent !== "pending") {
+          await this.complete(job);
+          return job.files?.length ? job.disposition === "keep" ? "kept" : "deleted" : "no_demo";
+        }
+        if (intent === "pending" && !job.deferDisposition) {
+          job.deferDisposition = true;
+          await this.save(job);
+        }
         if (job.owner) {
           if (await this.options.probeOwner(job.owner) !== "gone") return "blocked";
         } else if (await this.options.probePrepared?.() !== "gone") return "blocked";
-        const candidates = job.stage === "frozen" ? job.files! : this.changed(job, await this.snapshot(this.directory(job)));
-        const names = candidates.map(file => file.name);
+        const names = (job.files ?? this.changed(job, await this.snapshot(this.directory(job)))).map(file => file.name);
+        if (names.some(name => !this.validName(name))) throw new Error("demo_file_unmanaged");
+        if (intent === "pending" || (!intent && job.deferDisposition && job.stage !== "frozen")) {
+          if (!job.files) {
+            job.files = await this.fingerprintCandidates(job, names);
+            job.stage = "ready";
+          }
+          await this.save(job);
+          return "ready";
+        }
+        if (discardArchive) await this.discardUncommittedArchives(job);
         if (job.stage !== "frozen") {
-          if (names.some(name => !this.validName(name))) throw new Error("demo_file_unmanaged");
-          const evidence = job.dev ? undefined : await this.options.readEvidence(id);
-          const normal = evidence?.get5Result.status === "normal";
+          const evidence = job.dev || discard ? undefined : await this.options.readEvidence(id);
+          const normal = intent === "normal" || evidence?.get5Result.status === "normal";
           for (const input of evidence?.demoFiles ?? []) {
             const normalized = input.replaceAll("\\", "/");
             const withExtension = normalized.endsWith(".dem") ? normalized : normalized + ".dem";
@@ -265,36 +320,51 @@ export class MatchDemoLifecycle {
             if (!this.validName(name) || withExtension !== name || !names.includes(name)) throw new Error("demo_evidence_conflict");
           }
           job.disposition = decideDemoDisposition(job.dev, normal);
-          job.evidence = { normal, ...(evidence?.get5Result.status === "abnormal" ? { reason: evidence.get5Result.reason } : {}) };
-          job.files = [];
-          for (const name of names.sort()) job.files.push({ name, ...await this.fingerprint(path.join(this.directory(job), name)), state: "pending" });
+          const reason = evidence?.get5Result.status === "abnormal" ? evidence.get5Result.reason : undefined;
+          job.evidence = { normal, reason };
+          job.files ??= await this.fingerprintCandidates(job, names);
           job.stage = "frozen"; await this.save(job);
         }
         if (!job.files?.length) { await this.complete(job); return "no_demo"; }
-        if (job.disposition === "keep") { await this.archive(id); return "kept"; }
+        if (intent === "normal" && !job.dev && job.disposition === "delete") {
+          if (job.files.some(file => file.state !== "pending")) throw new Error("demo_disposition_conflict");
+          job.disposition = "keep";
+          job.evidence = { normal: true };
+          await this.save(job);
+        }
+        if (job.disposition === "keep") {
+          this.activeArchive = id;
+          this.limitActiveArchive();
+          try { await this.archive(id); }
+          finally {
+            this.activeArchive = undefined;
+            clearTimeout(this.archiveStopTimer);
+            this.archiveStopTimer = undefined;
+          }
+          return "kept";
+        }
         for (const file of job.files) {
           if (file.state === "deleted") continue;
           const source = path.join(this.directory(job), file.name);
           const current = await maybeStat(source);
           if (!current && file.state === "deleting") { await this.sync(this.directory(job)); file.state = "deleted"; await this.save(job); continue; }
           if (!current || !this.sameFile(file, await this.fingerprint(source))) throw new Error("demo_file_changed");
-          if (this.cancelled) throw new Error("demo_archive_cancelled");
+          if (this.stopped && this.cancelled) throw new Error("demo_archive_cancelled");
           if (job.owner && await this.options.probeOwner(job.owner) !== "gone") return "blocked";
           file.state = "deleting"; await this.save(job);
           if (!this.sameFile(file, await this.fingerprint(source))) throw new Error("demo_file_changed");
-          if (this.cancelled) throw new Error("demo_archive_cancelled");
+          if (this.stopped && this.cancelled) throw new Error("demo_archive_cancelled");
           await fs.unlink(source); await this.sync(this.directory(job));
           file.state = "deleted"; await this.save(job);
         }
         await this.complete(job); return "deleted";
       } catch (error) { this.failures.push(error); this.report(id, error); return "blocked"; }
-    }).then(result => {
-      if (result === "blocked") this.scheduleRetry(id);
-      else {
-        this.pendingSettlements.delete(id);
-        clearTimeout(this.retries.get(id));
-        this.retries.delete(id);
-      }
+    };
+    return this.mutate(async () => {
+      this.pendingSettlements.add(id);
+      const result = await settleJob();
+      if (result === "blocked") this.scheduleRetry(id, intent);
+      else this.clearSettlementRetry(id);
       return result;
     });
   }
@@ -306,22 +376,35 @@ export class MatchDemoLifecycle {
     });
     return [...new Set([...ids, ...this.pendingSettlements])].sort();
   }
-  async recover(): Promise<void> {
+  async recover(managedAttempts?: ReadonlySet<string>): Promise<void> {
     for (const id of await this.pendingMatchIds()) {
-      if (await this.settle(id) === "blocked") this.report(id, new Error("demo_recovery_blocked"));
+      const intent = managedAttempts ? managedAttempts.has(id) ? "pending" : "file_evidence" : undefined;
+      if (await this.settle(id, intent) === "blocked") this.report(id, new Error("demo_recovery_blocked"));
     }
   }
 
-  private scheduleRetry(id: string): void {
-    if (this.stopped || this.retries.has(id)) return;
+  private clearSettlementRetry(id: string): void {
+    this.pendingSettlements.delete(id);
+    clearTimeout(this.retries.get(id)?.timer);
+    this.retries.delete(id);
+  }
+
+  private scheduleRetry(id: string, intent?: DemoSettlementIntent): void {
+    if (this.stopped || this.serviceStopping) return;
+    const existing = this.retries.get(id);
+    if (existing) {
+      if (intent) existing.intent = intent;
+      return;
+    }
     const timer = setTimeout(() => {
+      const retry = this.retries.get(id);
       this.retries.delete(id);
-      if (this.stopped) return;
-      void this.settle(id).catch(error => {
-        this.report(id, error); this.scheduleRetry(id);
+      if (!retry || this.stopped) return;
+      void this.settle(id, retry.intent).catch(error => {
+        this.report(id, error); this.scheduleRetry(id, retry.intent);
       });
     }, 60000);
-    timer.unref(); this.retries.set(id, timer);
+    timer.unref(); this.retries.set(id, { timer, intent });
   }
   private matches(view: ArchiveInspection, file: DemoFile): boolean {
     return view.memberName === file.name && String(view.size) === file.size && view.sha256 === file.sha256 &&
@@ -355,6 +438,35 @@ export class MatchDemoLifecycle {
     }
     delete file.attempt; await this.save(job);
   }
+  private async discardUncommittedArchives(job: DemoJob): Promise<void> {
+    const directory = this.archiveDirectory(job);
+    for (const file of job.files ?? []) {
+      const final = path.join(directory, file.name + ".tar.xz");
+      const published = await maybeStat(final);
+      if (published) {
+        if (!await this.published(job, file) || !sameArchiveIdentity(published, await archiveFile(final, published.nlink))) {
+          throw new Error("demo_archive_conflict");
+        }
+        await fs.unlink(final);
+      }
+      if (file.attempt) {
+        const temporary = this.attemptPath(job, file);
+        const info = await maybeStat(temporary);
+        if (info) {
+          const owned = info.dev.toString() === file.attempt.dev && info.ino.toString() === file.attempt.ino;
+          const emptyReservation = file.attempt.dev === undefined && file.attempt.ino === undefined && info.size === 0n;
+          if (!info.isFile() || info.nlink !== 1n || (!owned && !emptyReservation) ||
+              !sameArchiveIdentity(info, await archiveFile(temporary))) throw new Error("demo_attempt_conflict");
+          await fs.unlink(temporary);
+        }
+        delete file.attempt;
+      }
+      if (file.state === "archived") file.state = "pending";
+    }
+    if (await maybeStat(directory)) await this.sync(directory);
+    job.stage = "ready";
+  }
+
   private async archive(id: string): Promise<void> {
     const job = await this.read(id); if (!job) return;
     if (job.disposition !== "keep" || job.stage !== "frozen" || !job.files) return;
@@ -424,18 +536,39 @@ export class MatchDemoLifecycle {
     const errors = this.failures.splice(0);
     if (errors.length) throw new AggregateError(errors, "demo_archive_failed");
   }
+  beginServiceShutdown(): void {
+    this.serviceStopping = true;
+    for (const { timer } of this.retries.values()) clearTimeout(timer);
+    this.retries.clear();
+    this.limitActiveArchive();
+  }
+
+  private limitActiveArchive(): void {
+    const id = this.activeArchive;
+    if (!id || !this.serviceStopping || this.stopped || this.archiveStopTimer || this.cancelled) return;
+    this.archiveStopTimer = setTimeout(() => {
+      void this.cancelArchive().catch(error => this.report(id, error));
+    }, 5000);
+  }
+
+  private cancelArchive(): Promise<void> {
+    this.cancelled = true;
+    return this.archiveCancellation ??= this.options.codec.cancel();
+  }
+
   close(): Promise<void> { return this.closing ??= this.finish(); }
   private async finish(): Promise<void> {
     this.stopped = true;
-    for (const timer of this.retries.values()) clearTimeout(timer);
-    this.retries.clear();
+    this.beginServiceShutdown();
+    clearTimeout(this.archiveStopTimer);
     let timer: NodeJS.Timeout | undefined;
     try {
       const timeout = new Promise<"timeout">(resolve => { timer = setTimeout(() => resolve("timeout"), 5000); });
-      if (await Promise.race([this.queue.then(() => "done"), timeout]) === "timeout") {
-        this.cancelled = true; await this.options.codec.cancel();
-      }
+      if (await Promise.race([this.queue.then(() => "done"), timeout]) === "timeout") await this.cancelArchive();
       await this.flush();
-    } finally { if (timer) clearTimeout(timer); await this.options.codec.cancel(); }
+    } finally {
+      clearTimeout(timer);
+      await this.cancelArchive();
+    }
   }
 }

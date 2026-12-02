@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, renameSync } from "node:fs";
 import { access, mkdir, open, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { assertPlainPath } from "../shared/managedFiles.js";
 import path from "node:path";
@@ -25,6 +25,7 @@ export interface WriteJsonFileOptions {
   pretty?: boolean;
   createParent?: boolean;
   durable?: boolean;
+  beforeReplace?: () => void;
 }
 
 export async function writeJsonFileAtomic(
@@ -44,7 +45,12 @@ export async function writeJsonFileAtomic(
       const handle = await open(tempPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (process.platform === "linux" ? constants.O_NOFOLLOW : 0), 0o600);
       try { await handle.writeFile(`${json}\n`, "utf8"); await handle.sync(); } finally { await handle.close(); }
     } else { await writeFile(tempPath, `${json}\n`, "utf8"); }
-    await rename(tempPath, filePath);
+    if (options.beforeReplace) {
+      options.beforeReplace();
+      renameSync(tempPath, filePath);
+    } else {
+      await rename(tempPath, filePath);
+    }
     if (options.durable && process.platform === "linux") {
       const directory = await open(path.dirname(filePath), constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
       try { await directory.sync(); } finally { await directory.close(); }

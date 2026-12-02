@@ -1,5 +1,5 @@
 import path from "node:path";
-import { ensureJsonFile, readJsonFile, writeJsonFileAtomic } from "../storage/jsonFile.js";
+import { ensureJsonFile, readJsonFile, writeJsonFileAtomic, type WriteJsonFileOptions } from "../storage/jsonFile.js";
 import type { MatchConnectInfo } from "../game/matchExecutor.js";
 import type { GameServerAttempt } from "../game/gameServerAttempt.js";
 import type { MatchFailureCause, MatchPhase, MatchTeam, MatchPlayerPolicyContext } from "./types.js";
@@ -79,6 +79,7 @@ export interface MatchRoomRecord {
   dev?: true;
   databaseWriteStarted?: boolean;
   gameServerAttempt?: GameServerAttempt;
+  gameServerRetryFrom?: GameServerAttempt;
   teamA: MatchTeam;
   teamB: MatchTeam;
   humanAccountIds?: string[];
@@ -189,7 +190,7 @@ export class MatchmakingStore {
   listRooms(): Promise<MatchRoomRecord[]> {
     return this.readRoomsFile().then((file) => file.rooms);
   }
-  saveRooms(rooms: MatchRoomRecord[], options?: { durable?: boolean }): Promise<void> {
+  saveRooms(rooms: MatchRoomRecord[], options?: Pick<WriteJsonFileOptions, "durable" | "beforeReplace">): Promise<void> {
     return this.enqueueRoomWrite(async () => {
       const file = await this.readRoomsFile();
       await this.writeRoomsFile({ ...file, rooms }, options);
@@ -265,7 +266,7 @@ export class MatchmakingStore {
     });
   }
 
-  private async writeRoomsFile(file: RoomsFile, options?: { durable?: boolean }): Promise<void> {
+  private async writeRoomsFile(file: RoomsFile, options?: Pick<WriteJsonFileOptions, "durable" | "beforeReplace">): Promise<void> {
     assertRoomsFile(file);
     await writeJsonFileAtomic(this.roomsPath, file, options);
   }

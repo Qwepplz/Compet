@@ -1,9 +1,10 @@
 import path from "node:path";
 import { lstat, readFile, readdir, rm } from "node:fs/promises";
-import type { MatchServerExitObservation, MatchServerExitReport } from "../game/matchExecutor.js";
+import { improvesServerExitReport, type MatchServerExitObservation, type MatchServerExitReport } from "../game/matchExecutor.js";
 import { gameServerAttemptSchema, gameServerRecordKey, type GameServerAttempt } from "../game/gameServerAttempt.js";
 import { z } from "zod";
 import { isValidMr12FinalScore } from "../game/get5MatchResult.js";
+import { isGameProcessIdentity, type GameProcessIdentity } from "../game/linuxProcess.js";
 import { shutdownEvidenceSchema, type ShutdownEvidence } from "../game/shutdownEvidence.js";
 import { assertPlainPath } from "../shared/managedFiles.js";
 import type { DatabaseSync } from "node:sqlite";
@@ -45,17 +46,25 @@ const exitInfoSchema = z.object({
   signal: z.custom<NodeJS.Signals>((value) => typeof value === "string" && /^SIG[A-Z0-9]+$/.test(value)).nullable(),
   signalNumber: z.number().int().positive().optional(),
   wrapperExitUnconfirmed: z.literal(true).optional(),
+  wrapperNotCreated: z.literal(true).optional(),
+  wrapperIdentity: z.custom<GameProcessIdentity>(isGameProcessIdentity).optional(),
   startupFailure: z.enum(["before_engine_exec", "invalid_configuration"]).optional(),
   get5TakeoverLogged: z.boolean().optional(),
   output: z.array(z.string()),
+});
+const wrapperExitConfirmationSchema = z.strictObject({
+  matchId: z.string().regex(SAFE_MATCH_ID_PATTERN),
+  serverRoot: z.string().min(1),
 });
 const serverExitObservationSchema = z.strictObject({
   matchId: z.string().regex(SAFE_MATCH_ID_PATTERN),
   observedAt: z.iso.datetime({ offset: true }),
   exitInfo: exitInfoSchema,
 });
+const recoveredGet5Schema = z.strictObject({ exitInfoObserved: z.boolean() });
 const serverExitReportSchema = z.object({
   exitInfo: exitInfoSchema,
+  recoveredGet5: recoveredGet5Schema.optional(),
   get5Result: z.union([
     z.object({ status: z.literal("normal"), result: get5ResultSchema }),
     z.object({ status: z.literal("abnormal"), reason: z.string().min(1) }),
@@ -70,8 +79,10 @@ const serverExitReportSchema = z.object({
   }).optional(),
 });
 
+type ServerExitCheckpoint = z.infer<typeof serverExitReportSchema>;
 export class MatchRecordStore {
-  private readonly attemptExitWrites = new Map<string, Promise<void>>();
+  private readonly attemptExitWrites = new Map<string, Promise<unknown>>();
+  private readonly exitObservationRevisions = new Map<string, Map<string, symbol>>();
 
   constructor(
     private readonly recordsDir: string,
@@ -95,7 +106,8 @@ export class MatchRecordStore {
     result: MatchSeriesResult,
     status: unknown,
     attempt?: GameServerAttempt,
-  ): Promise<void> {
+    shouldCommit?: () => boolean,
+  ): Promise<void | false> {
     this.assertSafeMatchId(matchId);
     const existing = this.readMatchRow(matchId);
     if (existing) {
@@ -117,6 +129,7 @@ export class MatchRecordStore {
     const resultJson = serializeJson(result);
     const completedAt = result.completedAt;
 
+    if (shouldCommit && !shouldCommit()) return false;
     withDatabaseTransaction(this.database, (database) => {
       database.prepare(`
         INSERT INTO matches (
@@ -253,32 +266,114 @@ export class MatchRecordStore {
   }
 
   async readServerExitReport(matchId: string, attempt?: GameServerAttempt): Promise<MatchServerExitReport | undefined> {
-    const file = this.matchFile(matchId, "server-exit.json", attempt);
-    if (attempt) await this.assertAttemptFile(file);
-    let raw: string;
-    try { raw = await readFile(file, "utf8"); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
-    const report = serverExitReportSchema.safeParse(JSON.parse(raw));
+    const stored = await this.readServerExitCheckpoint(matchId, attempt);
+    if (!stored) return undefined;
+    const { recoveredGet5: _recoveredGet5, ...report } = await this.applyExitObservation(matchId, attempt, stored);
+    return report;
+  }
+
+  private async readServerExitCheckpoint(matchId: string, attempt?: GameServerAttempt): Promise<ServerExitCheckpoint | undefined> {
+    const value = await this.readServerExitValue(matchId, attempt);
+    if (value === undefined) return undefined;
+    const report = serverExitReportSchema.safeParse(value);
     if (!report.success) throw new Error("Invalid saved server exit report: " + matchId, { cause: report.error });
     return report.data;
   }
 
-  async saveServerExitReport(matchId: string, report: MatchServerExitReport, attempt?: GameServerAttempt): Promise<void> {
-    const options = { pretty: false, durable: true };
-    if (attempt) {
-      await this.saveFirstAttemptExit(matchId, "server-exit.json", attempt, options,
-        serverExitReportSchema.parse(report), () => this.readServerExitReport(matchId, attempt));
-      return;
+  async readUnconfirmedGameServerWrapper(matchId: string, attempt: GameServerAttempt) {
+    const value = await this.readServerExitValue(matchId, attempt);
+    if (value === undefined) return undefined;
+    const { exitInfo, get5Result, recoveredGet5 } = z.object({
+      exitInfo: exitInfoSchema,
+      recoveredGet5: recoveredGet5Schema.optional(),
+      get5Result: z.object({ status: z.string() }).optional().catch(undefined),
+    }).parse(value);
+    if (!exitInfo.wrapperExitUnconfirmed) return undefined;
+    if (recoveredGet5) return recoveredGet5.exitInfoObserved ? exitInfo : undefined;
+    // The legacy result-only checkpoint used a synthetic exit with no process observation.
+    const resultOnly = get5Result?.status === "normal" && exitInfo.code === null && exitInfo.signal === null &&
+      exitInfo.output.length === 0 && exitInfo.signalNumber === undefined && !exitInfo.wrapperIdentity &&
+      exitInfo.startupFailure === undefined && !exitInfo.get5TakeoverLogged;
+    return resultOnly ? undefined : exitInfo;
+  }
+
+  private async readServerExitValue(matchId: string, attempt?: GameServerAttempt): Promise<unknown> {
+    const file = this.matchFile(matchId, "server-exit.json", attempt);
+    if (attempt) await this.assertAttemptFile(file);
+    try { return JSON.parse(await readFile(file, "utf8")); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
+  }
+
+  async saveServerExitReport(
+    matchId: string, report: MatchServerExitReport, attempt?: GameServerAttempt,
+    recoveredGet5?: ServerExitCheckpoint["recoveredGet5"],
+  ): Promise<MatchServerExitReport> {
+    const stored = await this.saveAttemptExitCheckpoint(
+      matchId, "server-exit.json", attempt, { pretty: false, durable: true },
+      serverExitReportSchema.parse(recoveredGet5 ? { ...report, recoveredGet5 } : report),
+      () => this.readServerExitCheckpoint(matchId, attempt),
+      (saved, incoming) => {
+        if (!saved) return this.applyExitObservation(matchId, attempt, incoming);
+        const chosen = improvesServerExitReport(incoming, saved) ? incoming : saved;
+        const firstExit = saved.recoveredGet5?.exitInfoObserved === false ? incoming : saved;
+        return this.applyExitObservation(matchId, attempt, {
+          ...chosen,
+          exitInfo: firstExit.exitInfo,
+          ...(chosen.recoveredGet5 ? { recoveredGet5: { exitInfoObserved: firstExit.recoveredGet5?.exitInfoObserved !== false } } : {}),
+        });
+      },
+    );
+    const { recoveredGet5: _recoveredGet5, ...current } = stored;
+    return current;
+  }
+
+  private async applyExitObservation(
+    matchId: string, attempt: GameServerAttempt | undefined, checkpoint: ServerExitCheckpoint,
+  ): Promise<ServerExitCheckpoint> {
+    const { recoveredGet5, get5Result } = checkpoint;
+    if (!recoveredGet5 || get5Result.status !== "normal") return checkpoint;
+    const observation = await this.readServerExitObservation(matchId, attempt);
+    if (!observation) return checkpoint;
+
+    let exitInfo = recoveredGet5.exitInfoObserved ? checkpoint.exitInfo : observation.exitInfo;
+    if (observation.exitInfo.wrapperExitUnconfirmed) {
+      const wrapperIdentity = exitInfo.wrapperIdentity ?? observation.exitInfo.wrapperIdentity;
+      exitInfo = { ...exitInfo, wrapperExitUnconfirmed: true, ...(wrapperIdentity ? { wrapperIdentity } : {}) };
     }
-    await this.saveMatchFile(matchId, "server-exit.json", report, options);
+    return {
+      ...checkpoint,
+      recoveredGet5: { exitInfoObserved: true },
+      exitInfo,
+      get5Result: { status: "normal", result: { ...get5Result.result, completedAt: observation.observedAt } },
+    };
   }
 
   async readServerExitObservation(matchId: string, attempt?: GameServerAttempt): Promise<MatchServerExitObservation | undefined> {
     return this.readShutdownCheckpoint(matchId, "server-exit-observed.json", serverExitObservationSchema, attempt);
   }
 
+  serverExitObservationRevision(matchId: string, attempt?: GameServerAttempt): symbol | undefined {
+    return this.exitObservationRevisions.get(matchId)?.get(gameServerRecordKey(matchId, attempt));
+  }
+
   async saveServerExitObservation(matchId: string, observation: MatchServerExitObservation, attempt?: GameServerAttempt): Promise<void> {
+    let revisions = this.exitObservationRevisions.get(matchId);
+    if (!revisions) {
+      revisions = new Map();
+      this.exitObservationRevisions.set(matchId, revisions);
+    }
     await this.saveShutdownCheckpoint(matchId, "server-exit-observed.json", serverExitObservationSchema, observation, attempt);
+    revisions.set(gameServerRecordKey(matchId, attempt), Symbol());
+  }
+
+  async readGameServerWrapperExitConfirmation(matchId: string, attempt: GameServerAttempt): Promise<string | undefined> {
+    const confirmation = await this.readShutdownCheckpoint(matchId, "server-wrapper-exit-confirmed.json", wrapperExitConfirmationSchema, attempt);
+    return confirmation?.serverRoot;
+  }
+
+  async saveGameServerWrapperExitConfirmation(matchId: string, attempt: GameServerAttempt, serverRoot: string): Promise<void> {
+    await this.saveShutdownCheckpoint(matchId, "server-wrapper-exit-confirmed.json", wrapperExitConfirmationSchema,
+      { matchId: gameServerRecordKey(matchId, attempt), serverRoot }, attempt);
   }
 
   async readShutdownEvidence(matchId: string, attempt?: GameServerAttempt): Promise<ShutdownEvidence | undefined> {
@@ -287,6 +382,18 @@ export class MatchRecordStore {
 
   async saveShutdownEvidence(matchId: string, evidence: ShutdownEvidence, attempt?: GameServerAttempt): Promise<void> {
     await this.saveShutdownCheckpoint(matchId, "shutdown-evidence.json", shutdownEvidenceSchema, evidence, attempt);
+  }
+
+  async hasGameServerAttemptStarted(matchId: string, attempt: GameServerAttempt): Promise<boolean> {
+    for (const name of ["engine-exec", "server.json"]) {
+      const file = this.matchFile(matchId, name, attempt);
+      await this.assertAttemptFile(file);
+      try { await lstat(file); return true; }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
+    return false;
   }
 
   gameServerEngineExecPath(matchId: string, attempt: GameServerAttempt): string {
@@ -313,17 +420,33 @@ export class MatchRecordStore {
     await this.saveMatchFile(matchId, "status.json", status, { pretty: false });
   }
 
+  discardInterruptedMatchResults(matchIds: readonly string[]): void {
+    if (matchIds.length === 0) return;
+    for (const matchId of matchIds) this.assertSafeMatchId(matchId);
+    withDatabaseTransaction(this.database, (database) => {
+      const deleteResult = database.prepare("DELETE FROM matches WHERE id = ?");
+      const deleteCompletionReceipt = database.prepare(
+        "DELETE FROM player_match_policy_receipts WHERE match_id = ? AND outcome = 'completed'",
+      );
+      for (const matchId of matchIds) {
+        deleteCompletionReceipt.run(matchId);
+        deleteResult.run(matchId);
+      }
+    });
+  }
+
   async deleteMatch(matchId: string): Promise<void> {
     this.assertSafeMatchId(matchId);
     withDatabaseTransaction(this.database, (database) => {
       database.prepare("DELETE FROM matches WHERE id = ?").run(matchId);
     });
-    await rm(path.join(this.recordsDir, "matches", matchId), { recursive: true, force: true });
+    await this.cleanupCompletedMatchFiles(matchId);
   }
 
   async cleanupCompletedMatchFiles(matchId: string): Promise<void> {
     this.assertSafeMatchId(matchId);
     await rm(path.join(this.recordsDir, "matches", matchId), { recursive: true, force: true });
+    this.exitObservationRevisions.delete(matchId);
   }
 
   async appendEvent(matchId: string, event: unknown): Promise<void> {
@@ -385,30 +508,32 @@ export class MatchRecordStore {
     if (checkpoint.matchId !== gameServerRecordKey(matchId, attempt)) {
       throw new Error("Invalid matchId for " + fileName + ": " + matchId);
     }
-    const options = { pretty: false, durable: true, createParent: fileName === "shutdown-evidence.json" };
-    if (attempt && fileName === "server-exit-observed.json") {
-      await this.saveFirstAttemptExit(matchId, fileName, attempt, options, checkpoint,
+    const options = { pretty: false, durable: true, createParent: fileName !== "server-exit-observed.json" };
+    if (attempt && fileName !== "shutdown-evidence.json") {
+      await this.saveAttemptExitCheckpoint(matchId, fileName, attempt, options, checkpoint,
         () => this.readShutdownCheckpoint(matchId, fileName, schema, attempt));
       return;
     }
     await this.saveMatchFile(matchId, fileName, checkpoint, options, attempt);
   }
 
-  private async saveFirstAttemptExit<T>(
-    matchId: string, fileName: string, attempt: GameServerAttempt,
+  private async saveAttemptExitCheckpoint<T>(
+    matchId: string, fileName: string, attempt: GameServerAttempt | undefined,
     options: { pretty: boolean; durable: boolean; createParent?: boolean },
-    value: T, read: () => Promise<T | undefined>,
-  ): Promise<void> {
+    value: T, read: () => Promise<T | undefined>, select?: (saved: T | undefined, incoming: T) => T | Promise<T>,
+  ): Promise<T> {
     const file = this.matchFile(matchId, fileName, attempt);
     const previous = this.attemptExitWrites.get(file) ?? Promise.resolve();
     const write = previous.catch(() => {}).then(async () => {
       // Reconfirm durability if an earlier write renamed the file and failed during sync.
       const saved = await read();
-      await this.saveMatchFile(matchId, fileName, saved ?? value, options, attempt);
+      const selected = select ? await select(saved, value) : saved ?? value;
+      await this.saveMatchFile(matchId, fileName, selected, options, attempt);
+      return selected;
     });
     this.attemptExitWrites.set(file, write);
     try {
-      await write;
+      return await write;
     } finally {
       if (this.attemptExitWrites.get(file) === write) this.attemptExitWrites.delete(file);
     }

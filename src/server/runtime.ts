@@ -156,6 +156,7 @@ export async function createRuntime(config: ServerConfig, layout?: ServerLayout)
       onServerExit: async (matchId, report, attempt) => {
         await matchmaking?.completeMatchFromServerExit(matchId, report, attempt);
       },
+      shouldReadServerExitResult: (matchId) => matchmaking?.acceptsServerExitResults(matchId) ?? true,
       onServerExitReportPending: (matchId, retry, attempt) => matchmaking?.scheduleServerExitReportAssemblyRetry(matchId, retry, attempt),
       onGameServerPresence: (matchId, steam64s, attempt) => matchmaking?.updateGameServerPresence(matchId, steam64s, attempt),
     });
@@ -246,17 +247,21 @@ export async function createRuntime(config: ServerConfig, layout?: ServerLayout)
       void reason;
       closePromise ??= (async () => {
         closeOfflineCleanup();
-        const demoClose = demos?.close();
-        void demoClose?.catch(() => undefined);
+        const shutdown = retryGameServerShutdown(() => matchmakingService.shutdownForServiceStop());
+        demos?.beginServiceShutdown();
         try {
-          return await retryGameServerShutdown(() => matchmakingService.shutdownForServiceStop());
+          return await shutdown;
         } finally {
           await app.close();
         }
       })();
       return closePromise;
     };
-    const recovery = matchmakingService.recoverForStartup(() => demos!.recover());
+    const recovery = matchmakingService.recoverForStartup(async () => {
+      const rooms = await matchmakingStore.listRooms();
+      const managedAttempts = new Set(rooms.map(room => room.gameServerAttempt?.id ?? room.id));
+      await demos!.recover(managedAttempts);
+    });
     void recovery.catch(error => process.stderr.write("Startup match recovery failed: " + String(error) + "\n"));
     return { app, close, recovery, accounts, sessions, auth, friends, matchmaking: matchmakingService, events, records };
   } catch (error) {

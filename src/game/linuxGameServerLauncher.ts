@@ -6,7 +6,7 @@ import { stripVTControlCharacters } from "node:util";
 import { delay } from "../shared/async.js";
 import { assertPlainPath, sameFingerprint } from "../shared/managedFiles.js";
 import { gameServerAttemptSchema } from "./gameServerAttempt.js";
-import { GameServerStartupExitError, type GameServerLauncher, type GameServerExitInfo, type GameServerStartupState, type LaunchedGameServer } from "./gameServerLauncher.js";
+import { FORKPTY_CREATION_FAILURE, GameServerStartupExitError, type GameServerLauncher, type GameServerExitInfo, type GameServerStartupState, type LaunchedGameServer } from "./gameServerLauncher.js";
 import { runCsgoLaunchEnvironment, type RunCsgoLaunchSpec } from "./runCsgoLaunchSpec.js";
 import {
   findLinuxGameProcess, inspectLinuxGameProcessIdentity, inspectLinuxGameRoot, inspectLinuxProcessUdpPort,
@@ -83,6 +83,11 @@ async function checkedStartupWrapper(spec: RunCsgoLaunchSpec): Promise<{
 export class LinuxGameServerLauncher implements GameServerLauncher {
   private readonly identities = new Map<string, GameProcessIdentity>();
   private readonly startupExits = new Map<string, StartupProbe>();
+  private readonly wrappers = new Map<string, {
+    attemptId: string;
+    confirmExit(): Promise<boolean>;
+    stopGame(): Promise<boolean>;
+  }>();
 
   constructor(private readonly options: { onStdout?: (text: string) => void; startupTimeoutMs?: number } = {}) {}
 
@@ -97,10 +102,21 @@ export class LinuxGameServerLauncher implements GameServerLauncher {
     return result;
   }
 
+  async confirmGameServerWrapperExit(serverRoot: string, attemptId: string): Promise<boolean | undefined> {
+    const wrapper = this.wrappers.get(path.resolve(serverRoot));
+    if (wrapper?.attemptId === attemptId) return wrapper.confirmExit();
+  }
+
+  async stopGameServerAttempt(serverRoot: string, attemptId: string): Promise<void> {
+    const wrapper = this.wrappers.get(path.resolve(serverRoot));
+    if (wrapper?.attemptId === attemptId) await wrapper.stopGame();
+  }
+
   async launch(spec: RunCsgoLaunchSpec): Promise<LaunchedGameServer> {
     if (process.platform !== "linux") fail("game_platform_unsupported");
     const root = path.resolve(spec.cwd);
-    if (this.startupExits.has(root)) fail("game_startup_exit_pending");
+    const previous = this.wrappers.get(root);
+    if (this.startupExits.has(root) || (previous && !await previous.confirmExit())) fail("game_startup_exit_pending");
     this.identities.delete(root);
     if (await inspectLinuxUdpPort(spec.port) !== "free") fail("game_port_busy");
     const wrapper = await checkedStartupWrapper(spec);
@@ -116,10 +132,11 @@ export class LinuxGameServerLauncher implements GameServerLauncher {
     } catch (error) {
       if (attemptId) {
         // node-pty 1.1.0 uses this exact error only when forkpty returned -1.
-        const failure = error instanceof Error && error.message === "forkpty(3) failed." ? error.message : undefined;
+        const creationFailed = error instanceof Error && error.message === FORKPTY_CREATION_FAILURE;
         this.startupExits.set(root, { attemptId, inspect: async () => {
-          if (!failure || !await startupRootIsFree()) return "pending";
-          return { code: null, signal: null, startupFailure: "before_engine_exec", output: [failure] };
+          if (!creationFailed || !await startupRootIsFree()) return "pending";
+          return { code: null, signal: null, wrapperNotCreated: true, startupFailure: "before_engine_exec",
+            output: [FORKPTY_CREATION_FAILURE] };
         } });
         const exitInfo = await this.inspectPendingStartupExit(root, attemptId);
         if (typeof exitInfo === "object") throw new GameServerStartupExitError(exitInfo);
@@ -151,11 +168,18 @@ export class LinuxGameServerLauncher implements GameServerLauncher {
     });
     let notifyWrapperExit!: () => void;
     const wrapperExited = new Promise<void>(resolve => { notifyWrapperExit = resolve; });
+    let handedOff = false;
+    let wrapperGone = false;
     const exitListener = child.onExit(info => {
       wrapperExit = info;
       notifyWrapperExit();
+      if (handedOff) exitListener.dispose();
     });
-    const dispose = () => { dataListener.dispose(); exitListener.dispose(); };
+    const dispose = () => {
+      dataListener.dispose();
+      handedOff = true;
+      if (!attemptId || wrapperExit || wrapperGone) exitListener.dispose();
+    };
     const readExitInfo = (requestedSignal: NodeJS.Signals | null = null): GameServerExitInfo => {
       const signalNumber = wrapperExit?.signal;
       const signal = signalNumber ? signalNames.get(signalNumber) : undefined;
@@ -164,16 +188,39 @@ export class LinuxGameServerLauncher implements GameServerLauncher {
         code: wrapperExit?.exitCode ?? null,
         signal: signal ?? requestedSignal,
         ...(signalNumber && !signal ? { signalNumber } : {}),
-        ...(!wrapperExit ? { wrapperExitUnconfirmed: true as const } : {}),
+        ...(!wrapperExit ? {
+          wrapperExitUnconfirmed: true as const,
+          ...(originalWrapper ? { wrapperIdentity: originalWrapper } : {}),
+        } : {}),
         ...(takeover ? { get5TakeoverLogged: true } : {}),
         output: [...output],
       };
     };
 
     let lastIdentity: GameProcessIdentity | undefined;
+    const stopGame = async () => {
+      const game = lastIdentity;
+      if (!game) return false;
+      const state = await probeLinuxGameProcess(game);
+      if (state === "unknown") fail("game_process_not_owned");
+      if (state !== "alive" || lastIdentity !== game) return false;
+      process.kill(game.pid, "SIGTERM");
+      return true;
+    };
+    const readWrapper = () => readLinuxProcessIdentity(child.pid, spec.cwd).catch(() => undefined);
+    const originalWrapper = attemptId ? await readWrapper() : undefined;
+    const confirmWrapperExit = async () => {
+      if (!wrapperExit && !wrapperGone && originalWrapper) {
+        const state = await inspectLinuxGameProcessIdentity(originalWrapper);
+        if (state === "gone") {
+          wrapperGone = true;
+          if (handedOff) exitListener.dispose();
+        }
+      }
+      return wrapperGone || wrapperExit !== undefined;
+    };
     if (attemptId) {
-      const readWrapper = () => readLinuxProcessIdentity(child.pid, spec.cwd).catch(() => undefined);
-      const originalWrapper = await readWrapper();
+      this.wrappers.set(root, { attemptId, confirmExit: confirmWrapperExit, stopGame });
       let observedExit: GameServerExitInfo | undefined;
       const startup: StartupProbe = { attemptId, inspect: async () => {
         if (observedExit) return observedExit;
@@ -182,7 +229,7 @@ export class LinuxGameServerLauncher implements GameServerLauncher {
           if (state === "alive") return "owned";
           if (state === "unknown") return "pending";
         }
-        if (!wrapperExit) {
+        if (!await confirmWrapperExit()) {
           const game = originalWrapper && await findLinuxGameProcess(child.pid, spec.cwd);
           if (!game) return "pending";
           const current = await readWrapper();
@@ -250,7 +297,7 @@ export class LinuxGameServerLauncher implements GameServerLauncher {
     const exitPromise = (async (): Promise<GameServerExitInfo> => {
       for (;;) {
         const processState = await inspectLinuxGameProcessIdentity(ownedIdentity);
-        const gameAbsent = processState === "gone" || (processState === "mismatch" && wrapperExit !== undefined &&
+        const gameAbsent = processState === "gone" || (processState === "mismatch" && await confirmWrapperExit() &&
           await inspectLinuxGameRoot(ownedIdentity.serverRoot) === "gone");
         if (gameAbsent && await inspectLinuxUdpPort(spec.port) === "free") {
           if (!wrapperExit) {
@@ -278,9 +325,7 @@ export class LinuxGameServerLauncher implements GameServerLauncher {
       getExitInfo: () => exitInfo,
       waitForExit: () => exitPromise,
       stop: async () => {
-        const state = await probeLinuxGameProcess(ownedIdentity);
-        if (state === "unknown") fail("game_process_not_owned");
-        if (state === "alive") { requestedSignal = "SIGTERM"; process.kill(ownedIdentity.pid, "SIGTERM"); }
+        if (await stopGame()) requestedSignal = "SIGTERM";
         const stopDeadline = Date.now() + 5_000;
         while (!exitInfo && Date.now() < stopDeadline) await delay(50);
         if (!exitInfo) fail("game_shutdown_timeout");

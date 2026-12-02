@@ -45,11 +45,13 @@ export interface MatchExecutorOptions {
   demos?: import("./matchDemoLifecycle.js").MatchDemoLifecycle;
   assets?: () => Promise<RunCsgoSource>;
   launcher: GameServerLauncher;
-  records?: Pick<MatchRecordStore, "saveServer" | "saveStatus" | "appendEvent"> & Partial<Pick<MatchRecordStore, "readServer" | "readServerExitObservation" | "saveServerExitObservation" | "gameServerEngineExecPath" | "listGameServerAttemptIds">>;
+  records?: Pick<MatchRecordStore, "saveServer" | "saveStatus" | "appendEvent"> & Partial<Pick<MatchRecordStore, "readServer" | "readUnconfirmedGameServerWrapper" | "readServerExitObservation" | "saveServerExitObservation" | "gameServerEngineExecPath" | "listGameServerAttemptIds" |
+    "readGameServerWrapperExitConfirmation" | "saveGameServerWrapperExitConfirmation">>;
   events?: Pick<RealtimeEventBus, "publish">;
   config: GameServerConfig;
   onServerExit?: (matchId: string, report: MatchServerExitReport, attempt?: GameServerAttempt) => Promise<void> | void;
   onServerExitReportPending?: (matchId: string, retry: () => Promise<void>, attempt?: GameServerAttempt) => void;
+  shouldReadServerExitResult?: (matchId: string) => boolean;
   onGameServerPresence?: (matchId: string, steam64s: readonly string[], attempt?: GameServerAttempt) => Promise<void> | void;
   emptyServerWatchdog?: EmptyServerWatchdogConfig;
   gameServerShutdownTimeoutMs?: number;
@@ -84,6 +86,10 @@ export interface MatchServerExitReport {
   get5Result: Get5MatchResultClassification;
   competStats: CompetMatchPlayerStats[];
   competHalfScores?: CompetMatchHalfScores;
+}
+
+export function improvesServerExitReport(incoming: MatchServerExitReport, current?: MatchServerExitReport): boolean {
+  return !current || (current.get5Result.status === "abnormal" && incoming.get5Result.status === "normal");
 }
 
 const ACTIVE_MATCH_CFG_PATH = "compet/active_match.cfg";
@@ -155,7 +161,10 @@ export class MatchExecutor {
         await mkdir(path.dirname(marker), { recursive: true });
       }
       signal?.throwIfAborted();
-      await this.options.demos?.prepare({ matchId: gameKey, dev: matchPlan.dev === true });
+      await this.options.demos?.prepare({
+        matchId: gameKey, dev: matchPlan.dev === true,
+        deferDisposition: attempt && this.options.onServerExit ? true : undefined,
+      });
       const launchScriptFingerprint = await this.writeMatchFiles(matchPlan, gameKey, ACTIVE_MATCH_RUNTIME_CFG_PATH);
       await this.options.records?.saveStatus(matchId, { phase: "server_prepare" });
       await this.options.records?.appendEvent(matchId, { type: "server_preparing", at: new Date().toISOString() });
@@ -238,7 +247,33 @@ export class MatchExecutor {
     const exit = await this.options.launcher.inspectPendingStartupExit?.(serverRoot, gameKey);
     if (!exit || typeof exit === "string") return exit;
     await this.handoffServerExit(matchId, Promise.resolve(exit), attempt, () => this.bindDemoOwner(gameKey));
-    return "reported";
+    return this.options.shouldReadServerExitResult?.(matchId) === false ? undefined : "reported";
+  }
+
+  async prepareFailedGameServerExit(
+    matchId: string, attempt: GameServerAttempt,
+  ): Promise<"pending" | "reported" | "confirmed"> {
+    const { serverRoot } = this.options.config;
+    const gameKey = gameServerRecordKey(matchId, attempt);
+    const owner = activeAssetRoots.get(path.resolve(serverRoot).toLowerCase());
+    if (owner && owner !== gameKey) return "pending";
+
+    const startup = await this.checkPendingGameServerStartup(matchId, attempt);
+    if (startup === "reported") return "reported";
+    if (startup === "owned" || (!startup && this.serverExitHandoffs.has(gameKey))) {
+      await this.emptyServerWatchdogs.get(gameKey)?.stopAndDrain();
+      await this.options.launcher.stopGameServerAttempt?.(serverRoot, gameKey);
+    }
+    if (startup || !await this.confirmGameServerExit(matchId, attempt)) return "pending";
+
+    const handoff = this.serverExitHandoffs.get(gameKey);
+    if (handoff) {
+      try { await handoff; }
+      catch { return "pending"; }
+      return "reported";
+    }
+    const observation = await this.options.records?.readServerExitObservation?.(matchId, attempt);
+    return observation ? "reported" : "confirmed";
   }
 
   async confirmGameServerExit(matchId: string, attempt: GameServerAttempt): Promise<boolean> {
@@ -248,6 +283,21 @@ export class MatchExecutor {
     const gameKey = gameServerRecordKey(matchId, attempt);
     const owner = activeAssetRoots.get(root.toLowerCase());
     if (owner && owner !== gameKey) return false;
+    const wrapperExited = await this.options.launcher.confirmGameServerWrapperExit?.(root, gameKey);
+    if (wrapperExited === false) return false;
+    const records = this.options.records;
+    const observation = this.pendingServerExitObservations.get(gameKey)?.observation ??
+      await records?.readServerExitObservation?.(matchId, attempt);
+    const exitInfo = observation?.exitInfo ?? await records?.readUnconfirmedGameServerWrapper?.(matchId, attempt);
+    if (exitInfo?.wrapperExitUnconfirmed) {
+      const wrapperIdentity = exitInfo.wrapperIdentity;
+      if (wrapperExited === true || (wrapperIdentity?.serverRoot === root &&
+          await inspectLinuxGameProcessIdentity(wrapperIdentity) === "gone")) {
+        await records?.saveGameServerWrapperExitConfirmation?.(matchId, attempt, root);
+      } else if (await records?.readGameServerWrapperExitConfirmation?.(matchId, attempt) !== root) {
+        return false;
+      }
+    }
     const saved = await this.options.records?.readServer?.(matchId, attempt) as { identity?: unknown } | null | undefined;
     const identity = isGameProcessIdentity(saved?.identity) ? saved.identity
       : owner === gameKey ? this.options.launcher.getIdentity?.(root) : undefined;
@@ -318,32 +368,57 @@ export class MatchExecutor {
     if (result === "closed" || result === "not_observed") {
       if (attempt && await this.checkPendingGameServerStartup(matchId, attempt)) return "exit_report_pending";
       try { await this.serverExitHandoffs.get(gameKey); }
-      catch { return "exit_report_pending"; }
+      catch { if (this.options.shouldReadServerExitResult?.(matchId) !== false) return "exit_report_pending"; }
       return result === "closed" ? "stopped" : "not_observed";
     }
     return owned ? "timeout" : "not_owned";
   }
 
-  async settleMatchDemos(matchId: string, attempt?: GameServerAttempt): Promise<void> {
+  async discardUnlaunchedDemos(matchId: string, attempt: GameServerAttempt): Promise<boolean> {
+    const gameKey = gameServerRecordKey(matchId, attempt);
+    if (await this.options.demos?.discardUnlaunched(gameKey) === false) return false;
+    const root = path.resolve(this.options.config.serverRoot).toLowerCase();
+    if (activeAssetRoots.get(root) === gameKey) activeAssetRoots.delete(root);
+    return true;
+  }
+
+  prepareMatchDemoSettlement(matchId: string, attempt?: GameServerAttempt): Promise<boolean> {
+    return this.processMatchDemos(matchId, attempt, "pending");
+  }
+
+  async settleMatchDemos(
+    matchId: string, attempt?: GameServerAttempt, intent?: import("./matchDemoLifecycle.js").DemoSettlementIntent,
+  ): Promise<void> {
+    await this.processMatchDemos(matchId, attempt, intent);
+  }
+
+  private async processMatchDemos(
+    matchId: string, attempt: GameServerAttempt | undefined, intent: import("./matchDemoLifecycle.js").DemoSettlementIntent | undefined,
+  ): Promise<boolean> {
     const gameKey = gameServerRecordKey(matchId, attempt);
     const root = path.resolve(this.options.config.serverRoot).toLowerCase();
     const owner = activeAssetRoots.get(root);
     if (attempt && owner && owner !== gameKey) throw new Error("asset_game_active");
-    const result = await this.options.demos?.settle(gameKey);
-    if (result === "blocked") throw Object.assign(new Error("demo_settle_blocked"), { code: "demo_settle_blocked" });
-    if (activeAssetRoots.get(root) === gameKey) activeAssetRoots.delete(root);
+    const result = await this.options.demos?.settle(gameKey, intent);
+    if (result === "blocked" || (result === "ready" && intent !== "pending")) {
+      throw Object.assign(new Error("demo_settle_blocked"), { code: "demo_settle_blocked" });
+    }
+    if (result !== "ready" && activeAssetRoots.get(root) === gameKey) activeAssetRoots.delete(root);
+    return result === "ready";
   }
 
-  async deleteMatchArtifacts(matchId: string, attempt?: GameServerAttempt): Promise<void> {
-    await this.settleMatchDemos(matchId, attempt);
+  async deleteMatchArtifacts(
+    matchId: string, attempt?: GameServerAttempt, scope: "attempt" | "match" = "match",
+  ): Promise<void> {
     const gameKeys = new Set([gameServerRecordKey(validateMatchId(matchId), attempt)]);
-    if (attempt) {
+    if (attempt && scope === "match") {
       for (const id of await this.options.records?.listGameServerAttemptIds?.(matchId) ?? []) gameKeys.add(id);
     }
     for (const gameKey of gameKeys) {
       const directory = path.dirname(competMatchStatsPath(this.options.config.serverRoot, gameKey));
       if (attempt) await assertPlainPath(directory);
       await rm(directory, { recursive: true, force: true });
+      await unlinkIfExists(path.join(this.options.config.serverRoot, "csgo", `get5_matchstats_${gameKey}.cfg`));
     }
   }
 
@@ -459,6 +534,7 @@ export class MatchExecutor {
       const submitReport = async () => {
         await drain?.();
         const observation = await this.persistServerExitObservation(pending);
+        if (this.options.shouldReadServerExitResult?.(matchId) === false) return;
         const report = await this.readObservedServerExitReport(observation);
         // Settlement may await the current prepare promise. Hand off without awaiting it.
         void Promise.resolve(onServerExit(matchId, report, attempt)).catch(this.serverExitErrorLogger(matchId));
@@ -481,6 +557,10 @@ export class MatchExecutor {
     return deferred;
   }
 
+  hasPendingServerExitObservation(matchId: string, attempt?: GameServerAttempt): boolean {
+    return this.pendingServerExitObservations.has(gameServerRecordKey(matchId, attempt));
+  }
+
   async flushPendingServerExitObservations(): Promise<void> {
     const results = await Promise.allSettled([...this.pendingServerExitObservations.values()].map(async pending => {
       // Give a failed online write a fresh attempt during shutdown.
@@ -499,6 +579,12 @@ export class MatchExecutor {
       pending.write = (async () => {
         const saved = await retryTemporaryServerIo(async () => records?.readServerExitObservation?.(matchId, attempt));
         const checkpoint = saved ?? observation;
+        if (attempt && checkpoint.exitInfo.wrapperExitUnconfirmed) {
+          const root = path.resolve(this.options.config.serverRoot);
+          if (await this.options.launcher.confirmGameServerWrapperExit?.(root, gameKey) === true) {
+            await retryTemporaryServerIo(async () => records?.saveGameServerWrapperExitConfirmation?.(matchId, attempt, root));
+          }
+        }
         // A failed directory sync can leave a visible file. Confirm a durable write before clearing the pending exit.
         await retryTemporaryServerIo(async () => records?.saveServerExitObservation?.(matchId, checkpoint, attempt));
         if (this.pendingServerExitObservations.get(gameKey) === pending) this.pendingServerExitObservations.delete(gameKey);
@@ -525,7 +611,7 @@ export class MatchExecutor {
     const get5Result = await retryTemporaryServerIo(() =>
       readGet5MatchResult(this.options.config.serverRoot, gameKey, completedAt, { allowManualFallback: false }));
     if (get5Result.status !== "normal") return undefined;
-    const exitInfo: GameServerExitInfo = { code: null, signal: null, wrapperExitUnconfirmed: true, output: [] };
+    const exitInfo: GameServerExitInfo = { code: null, signal: null, output: [] };
     return this.assembleServerExitReport(gameKey, exitInfo, get5Result);
   }
 

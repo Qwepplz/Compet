@@ -68,8 +68,8 @@ export class PlayerMatchPolicyStore {
         "SELECT outcome, payload_json FROM player_match_policy_receipts WHERE match_id = ?",
       ).get(input.matchId);
       if (receipt) {
-        if (receipt.outcome !== payload.outcome || (receipt.payload_json !== payloadJson &&
-            (failureCause === undefined || !matchesLegacyFailedReceipt(receipt.payload_json, payload)))) {
+        if (receipt.outcome !== payload.outcome ||
+            (receipt.payload_json !== payloadJson && !matchesStoredOutcome(receipt.payload_json, payload))) {
           throw new Error("Conflicting player match policy receipt");
         }
         return "duplicate";
@@ -125,12 +125,13 @@ function normalizeOutcome(input: PlayerMatchPolicyOutcome) {
     dev: input.dev, forcedBalance: context.forcedBalance, humanAccountIds, manualReadyAccountIds };
 }
 
-function matchesLegacyFailedReceipt(raw: unknown, expected: ReturnType<typeof normalizeOutcome>): boolean {
+function matchesStoredOutcome(raw: unknown, expected: ReturnType<typeof normalizeOutcome>): boolean {
   if (typeof raw !== "string") return false;
   let saved: Record<string, unknown>;
   try { saved = JSON.parse(raw); }
   catch { return false; }
   if (!saved || typeof saved !== "object" || Array.isArray(saved)) return false;
+  if (expected.outcome === "completed") delete saved.previousStates;
   const fields = Object.entries(expected);
   return Object.keys(saved).length === fields.length && fields.every(([key, value]) =>
     Object.hasOwn(saved, key) && JSON.stringify(saved[key]) === JSON.stringify(value));

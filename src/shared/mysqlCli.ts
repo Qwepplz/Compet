@@ -38,7 +38,9 @@ export async function resolveMysqlTool(input: {
         childProcess.execFile(absolute, ["--version"], { windowsHide: true, shell: false, timeout: 5_000, maxBuffer: 16 * 1024 },
           (error, output) => error ? reject(error) : resolve(output));
       });
-      if (!/\bmysql(?:dump)?(?:\.exe)?\s+Ver\s+[0-9]+\.[0-9]+/i.test(stdout)) { reasonCode = "version_probe_failed"; continue; }
+      const version = /^\s*(?:[^\r\n]*[\\/])?(mysql(?:dump)?)(?:\.exe)?\s+Ver\s+\d+(?:\.\d+)+(?:\s+Distrib\s+(\d+\.\d+\.\d+)(?=[,\s-]|$))?/i.exec(stdout);
+      if (version?.[1].toLowerCase() !== name) { reasonCode = "version_probe_failed"; continue; }
+      if (!version[2]?.startsWith("5.6.")) { reasonCode = "mysql_version_unsupported"; continue; }
       return absolute;
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;

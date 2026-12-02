@@ -6,10 +6,10 @@ import type { FriendListDto } from "../friends/friendService.js";
 import type { CompetMatchHalfScores, CompetMatchPlayerStats, CompetSideHalfScore } from "../game/competMatchStats.js";
 import type { Get5MatchSeriesResult } from "../game/get5MatchResult.js";
 import { gameServerRecordKey, type GameServerAttempt } from "../game/gameServerAttempt.js";
-import { GameServerStartupExitError, type GameServerExitInfo } from "../game/gameServerLauncher.js";
+import { GameServerStartupExitError, wasGameServerWrapperNeverCreated } from "../game/gameServerLauncher.js";
 import { calculateHltvRating2 } from "../game/matchRating.js";
 import type { ShutdownEvidence } from "../game/shutdownEvidence.js";
-import { GameServerShutdownRetryError, type GameServerShutdownResult, type MatchConnectInfo, type MatchServerExitObservation, type MatchServerExitReport } from "../game/matchExecutor.js";
+import { GameServerShutdownRetryError, improvesServerExitReport, type GameServerShutdownResult, type MatchConnectInfo, type MatchServerExitObservation, type MatchServerExitReport } from "../game/matchExecutor.js";
 import { DEFAULT_RANKME_SCORE, lookupRankmeScore, type RankmeScoreReader } from "../rankme/rankmeScoreStore.js";
 import { rankmeDisplayFromLookup, type RankmeDisplay } from "../rankme/rankmeStandings.js";
 import type { GamePresenceChange, PresenceService } from "../presence/presenceService.js";
@@ -43,7 +43,6 @@ const READY_TIMEOUT_MS = 45_000;
 const FLOW_START_LEAD_MS = 1_000;
 
 const TERMINAL_ROOM_MEMORY_TTL_MS = 60 * 60 * 1000;
-const SERVER_EXIT_PENDING = Symbol("server exit pending");
 
 function getPendingPreparation(party: PartyRecord | undefined): { deadlineAt: string; cancelled?: boolean } | undefined {
   if (!party) return undefined;
@@ -218,14 +217,18 @@ export interface MatchExecutorPort {
   collectShutdownEvidence?(
     matchId: string, attempt?: GameServerAttempt,
   ): Promise<ShutdownEvidence>;
-  settleMatchDemos?(matchId: string, attempt?: GameServerAttempt): Promise<void>;
+  prepareMatchDemoSettlement?(matchId: string, attempt?: GameServerAttempt): Promise<boolean>;
+  discardUnlaunchedDemos?(matchId: string, attempt: GameServerAttempt): Promise<boolean>;
+  settleMatchDemos?(matchId: string, attempt?: GameServerAttempt, intent?: "normal" | "abnormal"): Promise<void>;
   getGameServerStatus?(): Promise<import("../server/adminStatus.js").AdminGameStatus>;
   prepare(plan: MatchPlan, signal?: AbortSignal, attempt?: GameServerAttempt): Promise<MatchConnectInfo>;
-  deleteMatchArtifacts?(matchId: string, attempt?: GameServerAttempt): Promise<void>;
+  deleteMatchArtifacts?(matchId: string, attempt?: GameServerAttempt, scope?: "attempt" | "match"): Promise<void>;
   requestGameServerShutdown?(matchId: string, attempt?: GameServerAttempt): Promise<GameServerShutdownResult>;
   checkPendingGameServerStartup?(matchId: string, attempt: GameServerAttempt): Promise<"pending" | "owned" | "reported" | undefined>;
+  prepareFailedGameServerExit?(matchId: string, attempt: GameServerAttempt): Promise<"pending" | "reported" | "confirmed">;
   confirmGameServerExit?(matchId: string, attempt: GameServerAttempt): Promise<boolean>;
   waitForServerExitHandoffs?(): Promise<ReadonlySet<string>>;
+  hasPendingServerExitObservation?(matchId: string, attempt?: GameServerAttempt): boolean;
   flushPendingServerExitObservations?(): Promise<void>;
   readObservedServerExitReport?(observation: MatchServerExitObservation): Promise<MatchServerExitReport>;
   readUnreportedNormalServerExitReport?(
@@ -254,7 +257,8 @@ export interface MatchmakingServiceDeps {
   botCatalog: BotCatalog;
   executor?: MatchExecutorPort;
   databaseBackup?: MatchDatabaseBackup;
-  records?: Pick<MatchRecordStore, "appendEvent" | "completeMatch" | "cleanupCompletedMatchFiles" | "deleteMatch" | "listPlayerCompletedMatches" | "listRecentMatchMaps" | "readCompletedMatch" | "readMatchPlan" | "saveMatchPlan" | "saveStatus"> & Partial<Pick<MatchRecordStore, "readServerExitReport" | "readServerExitObservation" | "saveServerExitReport" | "readShutdownEvidence" | "saveShutdownEvidence">>;
+  records?: Pick<MatchRecordStore, "appendEvent" | "completeMatch" | "cleanupCompletedMatchFiles" | "deleteMatch" | "discardInterruptedMatchResults" | "listPlayerCompletedMatches" | "listRecentMatchMaps" | "readCompletedMatch" | "readMatchPlan" | "saveMatchPlan" | "saveStatus"> & Partial<Pick<MatchRecordStore, "readServerExitReport" | "readServerExitObservation" | "serverExitObservationRevision" | "saveServerExitReport" | "readShutdownEvidence" | "saveShutdownEvidence" |
+    "hasGameServerAttemptStarted">>;
   rankme?: RankmeScoreReader;
   events?: { publish(event: RealtimeEvent): void };
   presence?: Pick<PresenceService, "get" | "replaceInGameAccounts">;
@@ -303,6 +307,7 @@ export interface ServiceShutdownSummary {
 interface CommittedMatchRepair {
   room: MatchRoomRecord;
   cleanupComplete: boolean;
+  demoPending?: true;
 }
 
 interface CommittedMatchReconciliation {
@@ -319,12 +324,25 @@ interface MatchTask {
   plan?: MatchPlan;
   attempt?: GameServerAttempt;
   nextAttempt?: GameServerAttempt;
+  retryConnectionWithdrawalPending?: true;
+  resumeMapReveal?: true;
+}
+
+interface ServerExitFailure {
+  report?: MatchServerExitReport;
+  cause: "server_quit" | "other";
+  terminal?: true;
 }
 
 interface AttemptExitCheckpoint<T> {
   matchId: string;
   attempt?: GameServerAttempt;
   value: T;
+}
+
+interface PendingServerExitReport extends AttemptExitCheckpoint<MatchServerExitReport> {
+  exitInfoObserved: boolean;
+  resultNeedsObservationTime: boolean;
 }
 
 type StopMatchTaskOptions = { discardBackup: boolean };
@@ -361,7 +379,9 @@ export class MatchmakingService {
   private readonly staleCompensationAttempts = new Map<string, { description: string; run: () => Promise<void>; delayMs: number }>();
   private readonly failedMatchCleanups = new Map<string, FailedMatchCleanupProgress>();
   private readonly preparationCancellationFailureEvents = new Map<string, string>();
-  private readonly pendingServerExitReports = new Map<string, AttemptExitCheckpoint<MatchServerExitReport>>();
+  private readonly pendingServerExitReports = new Map<string, PendingServerExitReport>();
+  private readonly serverExitFailures = new Map<string, ServerExitFailure>();
+  private readonly pendingTerminalRollbackCheckpoints = new Set<string>();
   private readonly pendingShutdownEvidence = new Map<string, AttemptExitCheckpoint<ShutdownEvidence>>();
   private readonly serverExitTasks = new Map<string, Promise<PublicMatchRoomRecord | undefined>>();
   private mutationQueue: Promise<unknown> = Promise.resolve();
@@ -507,8 +527,10 @@ export class MatchmakingService {
     } while (this.cleanupTasks.size > 0);
     this.clearPendingTimeouts();
     await this.deps.executor?.flushPendingServerExitObservations?.();
-    await this.enqueueMutation(() => this.flushPendingServerExitReports());
+    if (this.shutdownRequested) this.pendingServerExitReports.clear();
+    else await this.enqueueMutation(() => this.flushPendingServerExitReports());
     await this.flushPendingShutdownEvidence();
+    this.serverExitFailures.clear();
     this.failedMatchCleanups.clear();
     this.serverFailureCleanupReveals.clear();
     this.preparationCancellationFailureEvents.clear();
@@ -529,12 +551,17 @@ export class MatchmakingService {
     this.preserveBackupsDuringShutdown = true;
     await this.stopBackgroundTasks();
 
-    const [roomsBeforeStop, partiesBeforeStop, indexedPendingCleanupIds] = await Promise.all([
-      this.deps.store.listRooms(),
+    try {
+      await this.discardInterruptedMatchResults();
+    } catch (error) {
+      throw new GameServerShutdownRetryError([error], "Failed to discard interrupted match results");
+    }
+    const [initialRooms, partiesBeforeStop, indexedPendingCleanupIds] = await Promise.all([
+      this.restoreUndispatchedAttemptsForShutdown(),
       this.deps.store.listParties(),
       this.deps.store.listPendingBackupCleanupMatchIds(),
     ]);
-    const roomIdsBeforeStop = new Set(roomsBeforeStop.map((room) => room.id));
+    const roomIdsBeforeStop = new Set(initialRooms.map((room) => room.id));
     const orphanedMatchIds = new Set([
       ...[...this.matchTasks.keys()].filter((matchId) => !roomIdsBeforeStop.has(matchId)),
       ...this.pendingPartyMatchIdsWithoutRoom(partiesBeforeStop, roomIdsBeforeStop),
@@ -542,11 +569,13 @@ export class MatchmakingService {
     ]);
     const knownMatchIds = new Set([
       ...this.matchTasks.keys(),
-      ...roomsBeforeStop.map((room) => room.id),
+      ...initialRooms.map((room) => room.id),
       ...indexedPendingCleanupIds,
       ...orphanedMatchIds,
     ]);
-    await Promise.all([...knownMatchIds].map((matchId) => this.stopMatchTask(matchId, { discardBackup: false })));
+    await Promise.all([...knownMatchIds].map(matchId => this.stopMatchTask(matchId, { discardBackup: false })));
+    const roomsBeforeStop = initialRooms.some(room => room.gameServerRetryFrom)
+      ? await this.restoreUndispatchedAttemptsForShutdown() : initialRooms;
 
     const gameServerShutdown = new Map<string, GameServerShutdownResult>();
     const gameServerPresenceStopped = new Map<string, boolean>();
@@ -572,25 +601,34 @@ export class MatchmakingService {
 
     // A timed-out probe can precede the launcher's exit notice. Drain the
     // registered handoffs before snapshotting the observations and settlement tasks.
-    const deferredExits = await this.deps.executor?.waitForServerExitHandoffs?.();
+    await this.deps.executor?.waitForServerExitHandoffs?.();
     await Promise.allSettled(this.serverExitTasks.values());
     await this.deps.executor?.flushPendingServerExitObservations?.();
-    await this.enqueueMutation(() => this.flushPendingServerExitReports());
     await this.flushPendingShutdownEvidence();
     const blockedDemos = new Set<string>();
     for (const matchId of knownMatchIds) {
       const attempt = roomsBeforeStop.find(room => room.id === matchId)?.gameServerAttempt;
       const shutdown = gameServerShutdown.get(matchId);
-      if (shutdown === "exit_report_pending" || deferredExits?.has(gameServerRecordKey(matchId, attempt)) ||
+      if (shutdown === "exit_report_pending" ||
           (attempt && shutdown && shutdown !== "stopped" && shutdown !== "not_observed")) {
         blockedDemos.add(matchId);
         continue;
       }
-      try { await this.settleDemosOutsideMutation(matchId, attempt); }
-      catch { blockedDemos.add(matchId); }
+      try {
+        const room = roomsBeforeStop.find(entry => entry.id === matchId);
+        if (room && attempt && isServerManagedPhase(room.phase)) {
+          const confirmed = await Promise.resolve(this.deps.executor?.confirmGameServerExit?.(matchId, attempt))
+            .catch(error => { throw new GameServerShutdownRetryError([error], "Failed to confirm server exit for " + matchId); });
+          if (!confirmed) { blockedDemos.add(matchId); continue; }
+        }
+        const completed = room ? room.phase === "completed" : !!await this.deps.records?.readCompletedMatch?.(matchId);
+        await this.settleDemosOutsideMutation(matchId, attempt, completed ? "normal" : "abnormal");
+      } catch (error) {
+        if (error instanceof GameServerShutdownRetryError) throw error;
+        blockedDemos.add(matchId);
+      }
     }
     const summary = await this.enqueueMutation(async () => {
-      await this.flushPendingServerExitReports();
       if (blockedDemos.size) {
         const indexed = await this.deps.store.listPendingBackupCleanupMatchIds();
         await this.deps.store.savePendingBackupCleanupMatchIds([...new Set([...indexed, ...blockedDemos])]);
@@ -606,64 +644,32 @@ export class MatchmakingService {
         ...currentIndexedCleanupIds,
         ...this.pendingPartyMatchIdsWithoutRoom(partiesBeforeUnlock, roomIds),
       ].filter((matchId) => !roomIds.has(matchId)));
-      const completedMatchIds = new Set<string>();
-      const pendingExitIds = new Set<string>();
-      const completionLookupFailedIds = new Set<string>();
-      for (const room of rooms) {
-        if (isTerminalMatchPhase(room.phase)) continue;
-        try {
-          if (await this.deps.records?.readCompletedMatch?.(room.id)) completedMatchIds.add(room.id);
-          else if (await this.hasPendingServerExit(room.id, room.gameServerAttempt)) pendingExitIds.add(room.id);
-        } catch (error) {
-          completionLookupFailedIds.add(room.id);
-          process.stderr.write(`Failed to check completed match before service-stop failure ${room.id}: ${error instanceof Error ? error.message : String(error)}\n`);
-        }
-      }
-      const activeRooms = rooms.filter((room) => (
-        !isTerminalMatchPhase(room.phase)
-        && !completedMatchIds.has(room.id)
-        && !pendingExitIds.has(room.id)
-        && !completionLookupFailedIds.has(room.id)
-        && !blockedDemos.has(room.id)
-      ));
+      const activeRooms = rooms.filter(room => !isTerminalMatchPhase(room.phase) && !blockedDemos.has(room.id));
       const failedAt = this.now();
       const failedRooms: {
-        previous: MatchRoomRecord;
         failed: ReturnType<typeof asFailedRoom>;
         databaseRestored?: boolean;
       }[] = [];
       for (const room of activeRooms) {
         const shutdown = gameServerShutdown.get(room.id);
         let failureCause: "server_quit" | "other" = "other";
+        let rolledBackRoom: MatchRoomRecord | undefined;
         let databaseRestored: boolean | undefined;
         if (isServerManagedPhase(room.phase) && (shutdown === "stopped" || shutdown === "not_observed")) {
           try {
-            if (await this.hasServerExitToSettle(room.id, room.gameServerAttempt)) {
-              pendingExitIds.add(room.id);
-              continue;
-            }
             failureCause = await this.serverExitFailureCause(room.id, room.gameServerAttempt);
-            if (gameServerPresenceStopped.get(room.id) !== false && room.databaseWriteStarted !== false &&
-                await this.databaseBackupExists(room.id)) {
-              const restoreError = await this.restoreMatchDatabase(room.id, { preserveBackup: true, deferForServerExit: true });
-              if (restoreError === SERVER_EXIT_PENDING) {
-                pendingExitIds.add(room.id);
-                continue;
-              }
-              databaseRestored = !restoreError;
-            }
-            if (await this.hasPendingServerExit(room.id, room.gameServerAttempt)) {
-              pendingExitIds.add(room.id);
-              continue;
+            if (gameServerPresenceStopped.get(room.id) !== false) {
+              rolledBackRoom = await this.restoreTerminalMatchDatabase(rooms, room, { allowMissingBackup: true });
+              databaseRestored = !!rolledBackRoom;
             }
           } catch (error) {
-            throw new GameServerShutdownRetryError([error], "Failed to check shutdown evidence for " + room.id);
+            throw new GameServerShutdownRetryError([error], "Failed to prepare shutdown failure for " + room.id);
           }
         }
-        failedRooms.push({ previous: room, failed: asFailedRoom(room, failedAt, failureCause), databaseRestored });
+        failedRooms.push({ failed: asFailedRoom(rolledBackRoom ?? room, failedAt, failureCause), databaseRestored });
       }
+      const roomsWithFailures = rooms.map((room) => failedRooms.find((entry) => entry.failed.id === room.id)?.failed ?? room);
       if (failedRooms.length > 0) {
-        const roomsWithFailures = rooms.map((room) => failedRooms.find((entry) => entry.previous.id === room.id)?.failed ?? room);
         const failedEvents = failedRooms.map(({ failed }) => this.failedMatchEventOutboxEntry(failed, "match_failed"));
         await this.deps.store.saveRoomsAndPendingMatchFailedEvents(roomsWithFailures, failedEvents);
       }
@@ -677,15 +683,15 @@ export class MatchmakingService {
 
       const unlockedPartyIds: string[] = [];
       const pendingCleanupMatchIds = new Set([
-        ...orphanedBackupCleanup.pendingMatchIds, ...pendingExitIds, ...blockedDemos, ...completionLookupFailedIds, ...failedIds,
+        ...orphanedBackupCleanup.pendingMatchIds, ...blockedDemos, ...failedIds,
       ]);
-      for (const { previous, failed, databaseRestored } of failedRooms) {
+      for (const { failed, databaseRestored } of failedRooms) {
         const shutdown = gameServerShutdown.get(failed.id) ?? "not_observed";
         if (databaseRestored === false || gameServerPresenceStopped.get(failed.id) === false ||
             (shutdown !== "stopped" && shutdown !== "not_observed")) continue;
         const hasBackup = await this.databaseBackupExists(failed.id);
-        if (databaseRestored === undefined && hasBackup && previous.databaseWriteStarted !== false &&
-            await this.restoreMatchDatabase(failed.id, { preserveBackup: true })) continue;
+        if (databaseRestored === undefined && hasBackup &&
+            !await this.restoreTerminalMatchDatabase(roomsWithFailures, failed)) continue;
 
         this.applyFailedPlayerPolicy(failed);
         if (hasBackup && !await this.discardMatchDatabaseBackup(failed.id)) continue;
@@ -732,37 +738,84 @@ export class MatchmakingService {
     return summary;
   }
 
+  private restoreUndispatchedAttemptsForShutdown(): Promise<MatchRoomRecord[]> {
+    return this.enqueueMutation(async () => {
+      try {
+        const rooms = await this.deps.store.listRooms();
+        const restored: MatchRoomRecord[] = [];
+        for (const room of rooms) {
+          const task = this.matchTasks.get(room.id);
+          if (isServerManagedPhase(room.phase) && task?.nextAttempt &&
+              (sameGameServerAttempt(room.gameServerAttempt, task.nextAttempt) || sameGameServerAttempt(room.gameServerAttempt, task.attempt))) {
+            restored.push({ ...room, gameServerAttempt: task.attempt, gameServerRetryFrom: undefined, databaseWriteStarted: false });
+          } else if (this.pendingTerminalRollbackCheckpoints.has(gameServerRecordKey(room.id, room.gameServerAttempt))) {
+            restored.push(asRolledBackRoom(room));
+          } else {
+            restored.push(await this.resolveRetryReservation(room));
+          }
+        }
+        // Reconfirm a repair that may already be visible after a directory sync error.
+        if (restored.some((room, index) => room !== rooms[index])) {
+          await this.deps.store.saveRooms(restored, { durable: true });
+          for (const room of restored) {
+            if (room.databaseWriteStarted === false) {
+              this.pendingTerminalRollbackCheckpoints.delete(gameServerRecordKey(room.id, room.gameServerAttempt));
+            }
+          }
+        }
+        return restored;
+      } catch (error) {
+        throw new GameServerShutdownRetryError([error], "Failed to restore active game server attempt during shutdown");
+      }
+    });
+  }
+
+  private async hasObservedRetryAttempt(room: MatchRoomRecord): Promise<boolean> {
+    const attempt = room.gameServerAttempt;
+    if (!attempt) return false;
+    const records = this.deps.records;
+    if (room.connect || await records?.hasGameServerAttemptStarted?.(room.id, attempt)) return true;
+    const observation = await records?.readServerExitObservation?.(room.id, attempt);
+    return !!observation && !wasGameServerWrapperNeverCreated(observation.exitInfo);
+  }
+
+  private async resolveRetryReservation(room: MatchRoomRecord): Promise<MatchRoomRecord> {
+    const previous = room.gameServerRetryFrom;
+    const candidate = room.gameServerAttempt;
+    if (!previous || !candidate || !isServerManagedPhase(room.phase) || this.matchTasks.has(room.id)) return room;
+    if (room.databaseWriteStarted !== false && (
+      !this.deps.records?.hasGameServerAttemptStarted || await this.hasObservedRetryAttempt(room) ||
+      !await this.deps.executor?.confirmGameServerExit?.(room.id, candidate)
+    )) return room;
+    if (await this.deps.executor?.discardUnlaunchedDemos?.(room.id, candidate) === false) return room;
+    // The previous attempt's rollback finished before the reservation was written.
+    return { ...room, gameServerAttempt: previous, gameServerRetryFrom: undefined, databaseWriteStarted: false };
+  }
+
+  private recoverRetryReservations(onlyMatchIds?: ReadonlySet<string>, expectedAttempt?: GameServerAttempt): Promise<MatchRoomRecord[]> {
+    return this.enqueueMutation(async () => {
+      const rooms = await this.deps.store.listRooms();
+      const recovered: MatchRoomRecord[] = [];
+      for (const room of rooms) {
+        if ((onlyMatchIds && !onlyMatchIds.has(room.id)) ||
+            (expectedAttempt && !sameGameServerAttempt(room.gameServerRetryFrom, expectedAttempt))) {
+          recovered.push(room);
+        } else {
+          recovered.push(await this.resolveRetryReservation(room));
+        }
+      }
+      if (recovered.some((room, index) => room !== rooms[index])) {
+        await this.deps.store.saveRooms(recovered, { durable: true });
+      }
+      return recovered;
+    });
+  }
+
   async recoverInterruptedMatches(
     onlyMatchIds?: ReadonlySet<string>, expectedAttempt?: GameServerAttempt,
   ): Promise<ServiceShutdownSummary> {
     const pendingExits = new Set<string>();
-    const restarted = new Set<string>();
-    if (this.deps.records?.readServerExitReport) for (const room of await this.deps.store.listRooms()) {
-      if (!isServerManagedPhase(room.phase) || onlyMatchIds && !onlyMatchIds.has(room.id)) continue;
-      const attempt = room.gameServerAttempt;
-      if (expectedAttempt && !sameGameServerAttempt(attempt, expectedAttempt)) continue;
-      if (attempt && onlyMatchIds && !this.startupRecoveryPending &&
-          await this.deps.executor?.checkPendingGameServerStartup?.(room.id, attempt) === "pending") {
-        pendingExits.add(room.id);
-        continue;
-      }
-      let report = await this.deps.records.readServerExitReport(room.id, attempt);
-      if (!report) {
-        const observation = await this.deps.records.readServerExitObservation?.(room.id, attempt);
-        if (!observation) continue;
-        if (!this.deps.executor?.readObservedServerExitReport) throw new Error("Cannot assemble observed server exit: " + room.id);
-        report = await this.deps.executor.readObservedServerExitReport(observation);
-      }
-      try {
-        const completed = await this.completeMatchFromServerExit(room.id, report, attempt);
-        const current = (await this.deps.store.listRooms()).find(entry => entry.id === room.id);
-        if (current && !sameGameServerAttempt(current.gameServerAttempt, attempt)) restarted.add(room.id);
-        else if (completed && isServerManagedPhase(completed.phase)) pendingExits.add(room.id);
-      } catch (error) {
-        pendingExits.add(room.id);
-        process.stderr.write("Saved server exit remains pending for " + room.id + ": " + String(error) + "\n");
-      }
-    }
+    const recoveredRooms = await this.recoverRetryReservations(onlyMatchIds, expectedAttempt);
     const recoveryAttempts = new Map<string, GameServerAttempt | undefined>();
     const scope = await this.enqueueMutation(async () => {
       const [rooms, parties, indexed] = await Promise.all([
@@ -789,12 +842,15 @@ export class MatchmakingService {
         }
       }
       for (const room of rooms) {
-        if (isServerManagedPhase(room.phase) && this.serverExitTasks.has(gameServerRecordKey(room.id, room.gameServerAttempt))) {
+        const task = this.matchTasks.get(room.id);
+        const reservationPending = task?.nextAttempt && this.canLaunchMatchTask(task);
+        if (isServerManagedPhase(room.phase) && (reservationPending ||
+            this.serverExitTasks.has(gameServerRecordKey(room.id, room.gameServerAttempt)))) {
           pendingExits.add(room.id);
         }
         if (candidates.has(room.id)) recoveryAttempts.set(room.id, room.gameServerAttempt);
       }
-      for (const id of [...pendingExits, ...restarted]) candidates.delete(id);
+      for (const id of pendingExits) candidates.delete(id);
       await this.deps.store.savePendingBackupCleanupMatchIds([...new Set([...indexed, ...candidates])]);
       return candidates;
     });
@@ -836,13 +892,30 @@ export class MatchmakingService {
     }
 
     const blockedDemos = new Set<string>();
+    let recoveryError: unknown;
     for (const matchId of scope) {
       const shutdown = gameServerShutdown.get(matchId);
       if (shutdown && shutdown !== "stopped" && shutdown !== "not_observed") { blockedDemos.add(matchId); continue; }
-      try { await this.settleDemosOutsideMutation(matchId, recoveryAttempts.get(matchId)); }
-      catch { blockedDemos.add(matchId); }
+      try {
+        const room = recoveredRooms.find(entry => entry.id === matchId);
+        const attempt = recoveryAttempts.get(matchId);
+        if (room && attempt && isServerManagedPhase(room.phase) &&
+            !await this.deps.executor?.confirmGameServerExit?.(matchId, attempt)) {
+          blockedDemos.add(matchId);
+          continue;
+        }
+        let completed: boolean;
+        try {
+          completed = room?.phase === "completed" ||
+            (!this.interruptedMatchIds.has(matchId) && !!await this.deps.records?.readCompletedMatch?.(matchId));
+        } catch (error) {
+          recoveryError ??= error;
+          blockedDemos.add(matchId);
+          continue;
+        }
+        await this.settleDemosOutsideMutation(matchId, attempt, completed ? "normal" : "abnormal");
+      } catch { blockedDemos.add(matchId); }
     }
-    let recoveryError: unknown;
     const summary = await this.enqueueMutation(async () => {
       const failedMatchIds: string[] = [];
       const unlockedPartyIds: string[] = [];
@@ -854,7 +927,14 @@ export class MatchmakingService {
           const room = rooms.find((candidate) => candidate.id === matchId);
           if (room) {
             if (!sameGameServerAttempt(room.gameServerAttempt, recoveryAttempts.get(matchId))) continue;
-            const committed = await this.reconcileCommittedMatchIfPresent(rooms, room);
+            const previous = await this.resolveRetryReservation(room);
+            if (previous !== room) {
+              await this.deps.store.saveRooms(rooms.map(entry => entry.id === matchId ? previous : entry), { durable: true });
+              recoveryAttempts.set(matchId, previous.gameServerAttempt);
+              continue;
+            }
+            const committed = this.interruptedMatchIds.has(matchId) ? undefined
+              : await this.reconcileCommittedMatchIfPresent(rooms, room);
             if (committed) {
               if (committed.retryRequired) continue;
             } else {
@@ -862,21 +942,21 @@ export class MatchmakingService {
               if (gameServerPresenceStopped.get(matchId) === false
                 || (shutdown !== "stopped" && shutdown !== "not_observed")) continue;
               const managed = isServerManagedPhase(room.phase);
-              if (managed && await this.hasServerExitToSettle(matchId, room.gameServerAttempt)) continue;
               const failureCause = managed ? await this.serverExitFailureCause(matchId, room.gameServerAttempt) : "other";
-              const restoreRequired = room.databaseWriteStarted !== false && await this.databaseBackupExists(matchId);
-              if (restoreRequired && await this.restoreMatchDatabase(matchId, { preserveBackup: true, deferForServerExit: managed })) continue;
-              const failed = asFailedRoom(room, this.now(), failureCause);
+              const rolledBackRoom = await this.restoreTerminalMatchDatabase(rooms, room, { allowMissingBackup: true });
+              if (!rolledBackRoom) continue;
+              const failed = asFailedRoom(rolledBackRoom, this.now(), failureCause);
               const outbox = await this.deps.store.listPendingMatchFailedEvents();
               const event = this.failedMatchEventOutboxEntry(failed, "match_failed");
               const locked = (await this.deps.store.listParties()).some((party) => party.lockedMatchId === matchId);
               const events = (room.phase !== "failed" || locked) && !outbox.some((entry) => entry.eventId === event.eventId)
                 ? [event] : [];
-              if (managed && await this.hasPendingServerExit(matchId, room.gameServerAttempt)) continue;
               await this.deps.store.saveRoomsAndPendingMatchFailedEvents(
                 rooms.map((candidate) => candidate.id === matchId ? failed : candidate), events,
               );
               if (room.phase !== "failed") failedMatchIds.push(matchId);
+              if (room.gameServerAttempt && this.deps.executor?.settleMatchDemos &&
+                  !this.settledDemoMatchIds.has(gameServerRecordKey(room.id, room.gameServerAttempt))) continue;
               this.applyFailedPlayerPolicy(failed);
               if (!await this.discardMatchDatabaseBackup(matchId)) continue;
               await this.deleteFailedMatchArtifacts(matchId);
@@ -1470,7 +1550,9 @@ export class MatchmakingService {
   }
 
   private async applyTerminalPlayerPolicyForRoom(room: MatchRoomRecord): Promise<void> {
-    const committed = await this.deps.records?.readCompletedMatch?.(room.id);
+    if (!isTerminalMatchPhase(room.phase)) return;
+    const committed = this.interruptedMatchIds.has(room.id) ? undefined
+      : await this.deps.records?.readCompletedMatch?.(room.id);
     if (committed) this.applyCompletedPlayerPolicy(room.id, committed);
     else if (room.phase === "failed") this.applyFailedPlayerPolicy(room);
     else if (room.phase === "completed" && room.dev !== true && room.matchPolicy
@@ -1967,10 +2049,25 @@ export class MatchmakingService {
   }
 
   private startupRecoveryPending = false;
+  private readonly interruptedMatchIds = new Set<string>();
+
+  acceptsServerExitResults(matchId?: string): boolean {
+    return !this.shutdownRequested && !this.startupRecoveryPending &&
+      (matchId === undefined || !this.interruptedMatchIds.has(matchId));
+  }
+
+  private discardInterruptedMatchResults(): Promise<void> {
+    return this.enqueueMutation(async () => {
+      const active = (await this.deps.store.listRooms()).filter(room => !isTerminalMatchPhase(room.phase));
+      const matchIds = active.map(room => room.id);
+      for (const matchId of matchIds) this.interruptedMatchIds.add(matchId);
+      if (matchIds.length) this.deps.records?.discardInterruptedMatchResults(matchIds);
+    });
+  }
 
   recoverForStartup(recoverDemos: () => Promise<void>): Promise<void> {
     this.startupRecoveryPending = true;
-    const stages = [recoverDemos, () => this.recoverCompletedMatches(),
+    const stages = [() => this.discardInterruptedMatchResults(), recoverDemos, () => this.recoverCompletedMatches(),
       () => this.recoverInterruptedMatches(), () => this.resumePendingTimeouts()];
     let nextStage = 0;
     const run = () => this.trackCleanup((async () => {
@@ -1995,10 +2092,12 @@ export class MatchmakingService {
   async recoverCompletedMatches(): Promise<void> {
     const deferred = new Set<string>();
     for (const room of await this.deps.store.listRooms()) {
+      if (this.interruptedMatchIds.has(room.id)) continue;
       if (room.phase === "failed") await this.stopMatchTask(room.id, { discardBackup: false });
       try {
-        if (isTerminalMatchPhase(room.phase) || await this.deps.records?.readCompletedMatch?.(room.id)) {
-          await this.settleDemosOutsideMutation(room.id, room.gameServerAttempt);
+        const completed = room.phase === "completed" || await this.deps.records?.readCompletedMatch?.(room.id);
+        if (isTerminalMatchPhase(room.phase) || completed) {
+          await this.settleDemosOutsideMutation(room.id, room.gameServerAttempt, completed ? "normal" : "abnormal");
         }
       } catch { deferred.add(room.id); this.scheduleCommittedMatchRecoveryRetry(room.id); }
     }
@@ -2008,6 +2107,7 @@ export class MatchmakingService {
       let recoveryFailed = false;
       if (records?.readCompletedMatch) {
         for (const room of rooms) {
+          if (this.interruptedMatchIds.has(room.id)) continue;
           if (deferred.has(room.id)) { recoveryFailed = true; continue; }
           let completedRecord: CompletedMatchRecord | null | undefined;
           try {
@@ -2060,23 +2160,34 @@ export class MatchmakingService {
 
   private async recoverCommittedMatch(matchId: string): Promise<void> {
     const records = this.deps.records;
-    if (!records?.readCompletedMatch) return;
-    const committed = await records.readCompletedMatch(matchId);
-    if (!committed) return;
+    if (!records?.readCompletedMatch || this.interruptedMatchIds.has(matchId)) return;
+    if (!await records.readCompletedMatch(matchId)) return;
     const previous = (await this.deps.store.listRooms()).find(entry => entry.id === matchId);
-    await this.settleDemosOutsideMutation(matchId, previous?.gameServerAttempt);
-    await this.enqueueMutation(async () => {
+    const reconcile = () => this.enqueueMutation(async () => {
       const rooms = await this.deps.store.listRooms();
-      const room = rooms.find((candidate) => candidate.id === matchId);
+      const room = rooms.find(candidate => candidate.id === matchId);
       if (!room) return;
       const latest = await records.readCompletedMatch(matchId);
       if (!latest) return;
-      const completed = await this.reconcileCommittedMatch(rooms, room, latest);
-      if (!completed || completed.retryRequired) throw new Error(`Committed match recovery is incomplete: ${matchId}`);
+      return await this.reconcileCommittedMatch(rooms, room, latest) ?? { room, retryRequired: true };
     });
+    const incomplete = () => new Error(`Committed match recovery is incomplete: ${matchId}`);
+    if (previous && previous.phase !== "completed") {
+      if (!this.acceptsServerExitResults(matchId)) return;
+      if (this.deps.executor?.prepareMatchDemoSettlement) {
+        await this.prepareDemosOutsideMutation(matchId, previous.gameServerAttempt);
+        const prepared = await reconcile();
+        if (prepared?.room.phase !== "completed") throw incomplete();
+        if (!prepared.retryRequired) return;
+      }
+    }
+    await this.settleDemosOutsideMutation(matchId, previous?.gameServerAttempt, "normal");
+    const completed = await reconcile();
+    if (completed?.retryRequired) throw incomplete();
   }
 
   private scheduleCommittedMatchRecovery(matchId: string): void {
+    if (this.shutdownRequested || this.interruptedMatchIds.has(matchId)) return;
     void this.trackCleanup(this.recoverCommittedMatch(matchId)).catch((error) => {
       process.stderr.write(
         `Failed to retry completed match recovery ${matchId}: ${error instanceof Error ? error.message : String(error)}\\n`,
@@ -2093,13 +2204,30 @@ export class MatchmakingService {
     );
   }
 
+  private readonly preparedDemoMatchIds = new Set<string>();
   private readonly settledDemoMatchIds = new Set<string>();
 
-  private async settleDemosOutsideMutation(matchId: string, attempt?: GameServerAttempt): Promise<void> {
+  private async prepareDemosOutsideMutation(matchId: string, attempt?: GameServerAttempt): Promise<void> {
+    const executor = this.deps.executor;
+    if (!executor?.prepareMatchDemoSettlement) return this.settleDemosOutsideMutation(matchId, attempt);
+    const gameKey = gameServerRecordKey(matchId, attempt);
+    if (this.preparedDemoMatchIds.has(gameKey) || this.settledDemoMatchIds.has(gameKey)) return;
+    if (await executor.prepareMatchDemoSettlement(matchId, attempt)) this.preparedDemoMatchIds.add(gameKey);
+    else this.settledDemoMatchIds.add(gameKey);
+  }
+
+  private async settleDemosOutsideMutation(
+    matchId: string, attempt?: GameServerAttempt, intent?: "normal" | "abnormal",
+  ): Promise<void> {
     const gameKey = gameServerRecordKey(matchId, attempt);
     if (this.settledDemoMatchIds.has(gameKey)) return;
-    await this.deps.executor?.settleMatchDemos?.(matchId, attempt);
+    await this.deps.executor?.settleMatchDemos?.(matchId, attempt, intent);
+    this.preparedDemoMatchIds.delete(gameKey);
     this.settledDemoMatchIds.add(gameKey);
+  }
+
+  private assertDemosPrepared(matchId: string, attempt?: GameServerAttempt): void {
+    if (!this.preparedDemoMatchIds.has(gameServerRecordKey(matchId, attempt))) this.assertDemosSettled(matchId, attempt);
   }
 
   private assertDemosSettled(matchId: string, attempt?: GameServerAttempt): void {
@@ -2115,7 +2243,7 @@ export class MatchmakingService {
       async () => {
         if (attempt) {
           const room = (await this.deps.store.listRooms()).find(entry => entry.id === matchId);
-          if (!room || !sameGameServerAttempt(room.gameServerAttempt, attempt)) return;
+          if (!room || !this.roomMatchesServerExit(room, attempt)) return;
         }
         await this.trackCleanup(retry());
       },
@@ -2123,12 +2251,16 @@ export class MatchmakingService {
   }
 
   completeMatchFromServerExit(
-    matchId: string, report: MatchServerExitReport, attempt?: GameServerAttempt,
+    matchId: string, report: MatchServerExitReport | undefined, attempt?: GameServerAttempt,
   ): Promise<PublicMatchRoomRecord | undefined> {
     const gameKey = gameServerRecordKey(matchId, attempt);
+    if (!this.acceptsServerExitResults(matchId)) return Promise.resolve(undefined);
+    if (report && !this.serverExitFailures.has(gameKey)) {
+      this.queueServerExitReport(gameKey, matchId, report, attempt);
+    }
     const active = this.serverExitTasks.get(gameKey);
     if (active) return active;
-    const task = this.trackCleanup(this.processServerExit(matchId, structuredClone(report), attempt));
+    const task = this.trackCleanup(this.processServerExit(matchId, this.pendingServerExitReports.get(gameKey)?.value, attempt));
     this.serverExitTasks.set(gameKey, task);
     const clear = () => { this.serverExitTasks.delete(gameKey); };
     void task.then(clear, clear);
@@ -2136,86 +2268,161 @@ export class MatchmakingService {
   }
 
   private async processServerExit(
-    matchId: string, report: MatchServerExitReport, attempt?: GameServerAttempt,
+    matchId: string, report: MatchServerExitReport | undefined, attempt?: GameServerAttempt,
   ): Promise<PublicMatchRoomRecord | undefined> {
     const gameKey = gameServerRecordKey(matchId, attempt);
     const task = this.matchTasks.get(matchId);
     if (task && sameGameServerAttempt(task.attempt, attempt)) await task.prepare;
+    const failure = this.serverExitFailures.get(gameKey);
+    const readObservationRevision = () => this.deps.records?.serverExitObservationRevision?.(matchId, attempt);
+    const hasPendingObservation = () => this.deps.executor?.hasPendingServerExitObservation?.(matchId, attempt) === true;
+    let observationRevision: ReturnType<typeof readObservationRevision>;
+    const readExitReport = () => {
+      observationRevision = readObservationRevision();
+      return this.readServerExitForSettlement(matchId, attempt);
+    };
     let registeredRetry = false;
-    let restoreError: string | typeof SERVER_EXIT_PENDING | undefined;
+    let retrySettlement = false;
     try {
       const roomAtExit = await this.enqueueMutation(async () => {
-        const room = (await this.deps.store.listRooms()).find(candidate => candidate.id === matchId);
-        if (!room || !sameGameServerAttempt(room.gameServerAttempt, attempt)) return undefined;
-        report = await this.persistServerExitReport(matchId, report, attempt);
+        const rooms = await this.deps.store.listRooms();
+        const room = rooms.find(candidate => candidate.id === matchId);
+        if (!room || !this.roomMatchesServerExit(room, attempt)) {
+          this.clearServerExitRecovery(gameKey);
+          return undefined;
+        }
+        if (!this.acceptsServerExitResults()) return undefined;
+        report = failure ? failure.report : await readExitReport() ?? report;
         return room;
       });
       if (!roomAtExit) return undefined;
 
-      const abnormal = report.get5Result.status !== "normal" && isServerManagedPhase(roomAtExit.phase);
-      const retryCandidate = attempt && abnormal && isUnexpectedServerExit(report.exitInfo) &&
-        report.exitInfo.get5TakeoverLogged !== true && Boolean(this.gameServerRetryTask(roomAtExit, attempt));
-      if (!retryCandidate) await this.settleDemosOutsideMutation(matchId, attempt);
-
-      let failureCause: "server_quit" | "other" = "other";
-      let retry = false;
-      if (abnormal && !await this.deps.records?.readCompletedMatch?.(matchId)) {
-        failureCause = await this.serverExitFailureCause(matchId, attempt);
-        if (retryCandidate && failureCause === "other") {
-          if (!await this.deps.executor?.confirmGameServerExit?.(matchId, attempt)) {
-            throw new Error("Game server exit remains unconfirmed: " + matchId);
-          }
-          retry = await this.withdrawRetryConnection(matchId, attempt);
-        }
+      const committedAtExit = await this.deps.records?.readCompletedMatch?.(matchId);
+      if (!report && !failure && !committedAtExit) {
+        if (!attempt || !isServerManagedPhase(roomAtExit.phase) ||
+            this.backgroundTasksStopping || !this.acceptsServerExitResults()) return undefined;
+        // The persisted attempt still identifies the exit to probe after its launch task is removed.
+        const prepared = await this.deps.executor?.prepareFailedGameServerExit?.(matchId, attempt);
+        report = await readExitReport();
+        if (!report && prepared !== "confirmed") throw new Error("Game server preparation exit remains pending: " + matchId);
       }
-      if (retryCandidate) await this.settleDemosOutsideMutation(matchId, attempt);
+
+      const activeExit = !committedAtExit && isServerManagedPhase(roomAtExit.phase);
+      let abnormal: boolean;
+      let failureCause: "server_quit" | "other";
+      let retryCandidate: boolean;
+      for (;;) {
+        abnormal = activeExit && (!!failure || report?.get5Result.status !== "normal");
+        const mayRetry = attempt && abnormal && !failure?.terminal &&
+          this.shouldRetryGameServerExit(roomAtExit, attempt, report, "other");
+        const needWrapperProof = attempt && report?.exitInfo.wrapperExitUnconfirmed;
+        const exitConfirmed = !attempt || (!mayRetry && !needWrapperProof) ||
+          await this.deps.executor?.confirmGameServerExit?.(matchId, attempt) === true;
+        if (needWrapperProof && !exitConfirmed) throw new Error("Game server exit remains unconfirmed: " + matchId);
+
+        if (abnormal && !attempt) await this.prepareDemosOutsideMutation(matchId, attempt);
+        failureCause = failure?.cause ?? (abnormal ? await this.serverExitFailureCause(matchId, attempt, exitConfirmed) : "other");
+        if (!this.acceptsServerExitResults()) return undefined;
+
+        retryCandidate = !!mayRetry && failureCause === "other";
+        if (abnormal && !failure && !report && !retryCandidate) {
+          const evidenceAvailable = await this.hasServerExitToSettle(matchId, attempt, { includeRunningTask: false });
+          if (!this.acceptsServerExitResults()) return undefined;
+          if (evidenceAvailable) {
+            report = await readExitReport();
+            if (!report) throw new Error("Game server exit evidence remains pending: " + matchId);
+            continue;
+          }
+        }
+
+        if (!failure && this.pendingServerExitReports.has(gameKey)) {
+          report = await this.enqueueMutation(async () => this.acceptsServerExitResults()
+            ? readExitReport()
+            : undefined);
+          if (!report) return undefined;
+          continue;
+        }
+
+        if (retryCandidate && !exitConfirmed) throw new Error("Game server exit remains unconfirmed: " + matchId);
+        if (abnormal && !failure) this.rememberServerExitFailure(gameKey, { report, cause: failureCause });
+        break;
+      }
+      const retry = retryCandidate && attempt && await this.withdrawRetryConnection(matchId, attempt, report);
+      if (abnormal) {
+        await this.settleDemosOutsideMutation(matchId, attempt, "abnormal");
+        if (retry) await this.deps.executor?.deleteMatchArtifacts?.(matchId, attempt, "attempt");
+      } else {
+        await this.prepareDemosOutsideMutation(matchId, attempt);
+      }
       const completed = await this.enqueueMutation(async () => {
         const rooms = await this.deps.store.listRooms();
-        const room = rooms.find(candidate => candidate.id === matchId);
-        if (!room || !sameGameServerAttempt(room.gameServerAttempt, attempt)) return undefined;
+        const current = rooms.find(candidate => candidate.id === matchId);
+        if (!current || !this.roomMatchesServerExit(current, attempt)) return undefined;
+        const room = sameGameServerAttempt(current.gameServerAttempt, attempt)
+          ? current : { ...current, gameServerAttempt: attempt, gameServerRetryFrom: undefined };
 
         const committed = await this.deps.records?.readCompletedMatch?.(matchId);
         if (committed) return this.finalizeCommittedMatch(rooms, room, committed);
-        if (!isServerManagedPhase(room.phase)) return this.toPublicRoom(room);
-        const savedReport = await this.deps.records?.readServerExitReport?.(matchId, attempt);
-        report = savedReport ?? report;
-        this.assertDemosSettled(matchId, attempt);
-
-        if (report.get5Result.status !== "normal") {
-          const retryTask = retry && attempt ? this.gameServerRetryTask(room, attempt) : undefined;
-          if (retryTask) {
-            if (!savedReport) throw new Error("Startup exit report is not durable: " + matchId);
+        if (!this.acceptsServerExitResults() || !isServerManagedPhase(room.phase)) return this.toPublicRoom(room);
+        this.assertDemosPrepared(matchId, attempt);
+        if (abnormal || report?.get5Result.status !== "normal") {
+          let retryTask: MatchTask | undefined;
+          if (attempt && !failure?.terminal && this.shouldRetryGameServerExit(room, attempt, report, failureCause)) {
+            const task = this.matchTasks.get(matchId);
+            if (!retry || !task?.plan || !sameGameServerAttempt(task.attempt, attempt) || !this.deps.databaseBackup) {
+              throw new Error("Game server retry preparation remains pending: " + matchId);
+            }
             if (!await this.databaseBackupExists(matchId)) throw new Error("Required startup retry backup is unavailable: " + matchId);
+            retryTask = task;
           }
-          restoreError = retryTask?.nextAttempt ? undefined
-            : await this.restoreMatchDatabase(matchId, { preserveBackup: true }, Boolean(retryTask));
-          if (restoreError) return this.toPublicRoom(room);
-          if (retryTask && attempt && this.gameServerRetryTask(room, attempt) === retryTask) {
-            if (!await this.deps.executor?.confirmGameServerExit?.(matchId, attempt)) {
-              throw new Error("Game server exit changed during rollback: " + matchId);
-            }
-            const lateCompletion = await this.deps.records?.readCompletedMatch?.(matchId);
-            if (lateCompletion) return this.finalizeCommittedMatch(rooms, room, lateCompletion);
-            if (this.canLaunchMatchTask(retryTask)) {
+          if (!retryTask || this.pendingTerminalRollbackCheckpoints.has(gameKey)) {
+            if (!await this.restoreTerminalMatchDatabase(rooms, room)) return this.toPublicRoom(room);
+          } else if (!this.retryRollbackCompleted(matchId, attempt) &&
+              !await this.restoreMatchDatabase(matchId, { allowSnapshotReads: true })) {
+            return this.toPublicRoom(room);
+          }
+          if (retryTask && attempt) {
+            retryTask.nextAttempt ??= { id: randomUUID(), number: attempt.number === 1 ? 2 : 3 };
+            if (this.canLaunchMatchTask(retryTask) && this.matchTasks.get(matchId) === retryTask) {
               const reserved = await this.reserveGameServerRetry(rooms, room, attempt, retryTask);
-              registeredRetry = true;
-              return this.toPublicRoom(reserved);
+              if (reserved) {
+                const activated = { ...reserved, databaseWriteStarted: true };
+                await this.deps.store.saveRooms(rooms.map(entry => entry.id === matchId ? activated : entry), { durable: true });
+                if (this.dispatchRegisteredGameServer(retryTask, activated.gameServerAttempt!)) {
+                  registeredRetry = true;
+                  return this.toPublicRoom(activated);
+                }
+              }
             }
           }
-          return this.toPublicRoom(await this.failMatchRoom(rooms, room, "match_failed", undefined, undefined, failureCause));
+          return this.toPublicRoom(await this.failMatchRoom(
+            rooms, asRolledBackRoom(room), "match_failed", undefined, undefined, failureCause));
         }
 
+        if (hasPendingObservation()) throw new Error("Server exit observation remains pending: " + matchId);
+        // MatchRecordStore calls this again after its last await, immediately before SQLite.
+        const shouldCommit = () => {
+          if (!this.acceptsServerExitResults(matchId)) return false;
+          if (this.pendingServerExitReports.has(gameKey) || observationRevision !== readObservationRevision() || hasPendingObservation()) {
+            retrySettlement = true;
+            return false;
+          }
+          return true;
+        };
+        if (!shouldCommit()) return this.toPublicRoom(room);
+        const failResult = () => {
+          if (shouldCommit()) {
+            this.rememberServerExitFailure(gameKey, { report, cause: "other", terminal: true });
+            retrySettlement = true;
+          }
+          return this.toPublicRoom(room);
+        };
+        const savedPlan = await this.readSavedMatchPlan(matchId);
+
         let result: MatchSeriesResult;
-        let savedPlan: MatchPlan | undefined;
         try {
           const alignedGet5Result = alignGet5ResultToRoom(room, report.get5Result.result);
           const { team1StartingSide: _team1StartingSide, team2StartingSide: _team2StartingSide, ...publicGet5Result } = alignedGet5Result;
-          savedPlan = await this.readSavedMatchPlan(matchId);
-          const players = await this.applyRankmeScores(
-            mergeMatchResultPlayers(room, report.competStats),
-            savedPlan?.rankmeScoresBefore,
-            savedPlan?.dev === true,
-          );
           result = {
             ...publicGet5Result,
             team1Name: room.teamA.name,
@@ -2223,33 +2430,38 @@ export class MatchmakingService {
             team2Name: room.teamB.name,
             ...(room.teamB.logoImage ? { team2LogoImage: room.teamB.logoImage } : {}),
             ...matchHalfScoresForRoom(report.competHalfScores, alignedGet5Result),
-            players,
+            players: await this.applyRankmeScores(
+              mergeMatchResultPlayers(room, report.competStats), savedPlan?.rankmeScoresBefore, savedPlan?.dev === true,
+            ),
           } as MatchSeriesResult;
         } catch (error) {
+          if (!shouldCommit()) return this.toPublicRoom(room);
           process.stderr.write(`Match result processing failed for ${matchId}: ${error instanceof Error ? error.message : String(error)}\n`);
-          restoreError = await this.restoreMatchDatabase(matchId, { preserveBackup: true });
-          if (restoreError) return this.toPublicRoom(room);
-          return this.toPublicRoom(await this.failMatchRoom(rooms, room, "match_failed"));
+          return failResult();
         }
+        if (!shouldCommit()) return this.toPublicRoom(room);
         const completedStatus = { phase: "completed", completedAt: result.completedAt, result, serverExit: report.exitInfo };
         try {
           if (!this.deps.records?.completeMatch) throw new Error("match records unavailable");
-          await this.deps.records.completeMatch(matchId, result, completedStatus, attempt);
+          if (await this.deps.records.completeMatch(matchId, result, completedStatus, attempt, shouldCommit) === false) {
+            return this.toPublicRoom(room);
+          }
         } catch (error) {
           let committedAfterFailure;
           try {
             committedAfterFailure = await this.deps.records?.readCompletedMatch?.(matchId);
           } catch (readError) {
             process.stderr.write(`Failed to verify completed match ${matchId}: ${readError instanceof Error ? readError.message : String(readError)}\n`);
+            if (attempt) throw readError;
             return this.toPublicRoom(room);
           }
           if (committedAfterFailure) {
             return this.finalizeCommittedMatch(rooms, room, committedAfterFailure);
           }
+          if (!shouldCommit()) return this.toPublicRoom(room);
+          if (attempt && (error as NodeJS.ErrnoException)?.code === "EIO") throw error;
           process.stderr.write(`Match result persistence failed for ${matchId}: ${error instanceof Error ? error.message : String(error)}\n`);
-          restoreError = await this.restoreMatchDatabase(matchId, { preserveBackup: true });
-          if (restoreError) return this.toPublicRoom(room);
-          return this.toPublicRoom(await this.failMatchRoom(rooms, room, "match_failed"));
+          return failResult();
         }
         let committedRecord: Pick<CompletedMatchRecord, "plan" | "result" | "completionEventPublished"> | undefined;
         try {
@@ -2263,23 +2475,16 @@ export class MatchmakingService {
         if (!committedRecord && savedPlan) {
           committedRecord = { plan: savedPlan, result };
         }
-        if (!committedRecord) {
-          restoreError = await this.restoreMatchDatabase(matchId, { preserveBackup: true });
-          if (restoreError) return this.toPublicRoom(room);
-          return this.toPublicRoom(await this.failMatchRoom(rooms, room, "match_failed"));
-        }
+        if (!committedRecord) return failResult();
         return this.finalizeCommittedMatch(rooms, room, committedRecord);
       });
-      this.pendingServerExitReports.delete(gameKey);
-      if (!registeredRetry && completed && isServerManagedPhase(completed.phase) &&
-          (report.get5Result.status !== "normal" || (attempt && restoreError))) {
+      // Recheck new exit evidence or finish a result failure outside the mutation queue.
+      if (retrySettlement) return this.processServerExit(matchId, undefined, attempt);
+      if (!registeredRetry && completed && isServerManagedPhase(completed.phase) && abnormal) {
         this.scheduleServerExitRecovery(matchId, report, attempt);
         return completed;
       }
-      const key = "server-exit:" + gameKey;
-      const timer = this.staleCompensationRetryTimers.get(key);
-      if (timer) this.clearTimeoutFn(timer);
-      this.staleCompensationRetryTimers.delete(key); this.staleCompensationAttempts.delete(key);
+      this.clearServerExitRecovery(gameKey);
       return completed;
     } catch (error) {
       this.scheduleServerExitRecovery(matchId, report, attempt);
@@ -2287,60 +2492,83 @@ export class MatchmakingService {
     }
   }
 
-  private withdrawRetryConnection(matchId: string, attempt: GameServerAttempt): Promise<boolean> {
+  private rememberServerExitFailure(gameKey: string, failure: ServerExitFailure): void {
+    this.serverExitFailures.set(gameKey, failure);
+    this.pendingServerExitReports.delete(gameKey);
+  }
+
+  private clearServerExitRecovery(gameKey: string): void {
+    this.serverExitFailures.delete(gameKey);
+    this.pendingServerExitReports.delete(gameKey);
+    const key = "server-exit:" + gameKey;
+    const timer = this.staleCompensationRetryTimers.get(key);
+    if (timer) this.clearTimeoutFn(timer);
+    this.staleCompensationRetryTimers.delete(key);
+    this.staleCompensationAttempts.delete(key);
+  }
+
+  private roomMatchesServerExit(room: MatchRoomRecord, attempt?: GameServerAttempt): boolean {
+    const task = this.matchTasks.get(room.id);
+    // A visible reservation is not an active attempt until its durable write allows dispatch.
+    if (task?.nextAttempt && sameGameServerAttempt(room.gameServerAttempt, task.nextAttempt)) {
+      return attempt !== undefined && sameGameServerAttempt(task.attempt, attempt);
+    }
+    return sameGameServerAttempt(room.gameServerAttempt, attempt);
+  }
+
+  private withdrawRetryConnection(
+    matchId: string, attempt: GameServerAttempt, report: MatchServerExitReport | undefined,
+  ): Promise<boolean> {
     return this.enqueueMutation(async () => {
       const rooms = await this.deps.store.listRooms();
       const room = rooms.find(candidate => candidate.id === matchId);
-      if (!room || !isServerManagedPhase(room.phase) || !sameGameServerAttempt(room.gameServerAttempt, attempt) ||
-          await this.deps.records?.readCompletedMatch?.(matchId) || !this.gameServerRetryTask(room, attempt)) return false;
-      if (room.phase !== "connect" && !room.connect) return true;
+      const task = this.matchTasks.get(matchId);
+      if (!room || !task || !isServerManagedPhase(room.phase) || !this.roomMatchesServerExit(room, attempt) ||
+          await this.deps.records?.readCompletedMatch?.(matchId) ||
+          !this.shouldRetryGameServerExit(room, attempt, report, "other")) return false;
+      if (!room.connect && !task.retryConnectionWithdrawalPending) return true;
 
+      task.retryConnectionWithdrawalPending = true;
       const preparing = { ...room, connect: undefined };
       await this.deps.store.saveRooms(rooms.map(candidate => candidate.id === matchId ? preparing : candidate), { durable: true });
       await this.emitRoomUpdated(preparing);
+      delete task.retryConnectionWithdrawalPending;
       return true;
     });
   }
 
-  private gameServerRetryTask(room: MatchRoomRecord, attempt: GameServerAttempt): MatchTask | undefined {
+  private shouldRetryGameServerExit(
+    room: MatchRoomRecord, attempt: GameServerAttempt, report: MatchServerExitReport | undefined, failureCause: "server_quit" | "other",
+  ): boolean {
     const task = this.matchTasks.get(room.id);
-    if (attempt.number === 3 || room.phase === "live" || !task?.plan ||
-        !this.deps.databaseBackup || !this.canLaunchMatchTask(task) || !sameGameServerAttempt(task.attempt, attempt) ||
-        this.failedMatchCleanups.has(room.id) || this.serverFailureCleanupReveals.has(room.id)) return undefined;
-    return task;
+    return failureCause === "other" && report?.exitInfo.get5TakeoverLogged !== true &&
+      report?.exitInfo.startupFailure !== "invalid_configuration" && room.phase !== "live" &&
+      attempt.number !== 3 && Boolean(task && this.canLaunchMatchTask(task)) &&
+      !this.failedMatchCleanups.has(room.id) && !this.serverFailureCleanupReveals.has(room.id);
   }
 
   private async reserveGameServerRetry(
     rooms: MatchRoomRecord[], room: MatchRoomRecord, previous: GameServerAttempt, task: MatchTask,
-  ): Promise<MatchRoomRecord> {
-    const next = task.nextAttempt ??= { id: randomUUID(), number: previous.number === 1 ? 2 : 3 };
-    let reserved: MatchRoomRecord;
-    try {
-      reserved = await this.registerGameServerAttempt(rooms, room, next);
-    } catch (error) {
-      // Visible but unconfirmed reservations, or an unreadable pointer, follow interruption recovery.
-      const persisted = await this.deps.store.listRooms().catch(() => undefined);
-      const current = persisted?.find(entry => entry.id === room.id);
-      if (!current || !sameGameServerAttempt(current.gameServerAttempt, previous)) {
-        this.schedulePreparationFailureRecovery(room.id, "server_preparation", error, current?.gameServerAttempt);
-      }
-      throw error;
+  ): Promise<MatchRoomRecord | undefined> {
+    const next = task.nextAttempt;
+    if (!next) throw new Error("Game server retry reservation is missing: " + room.id);
+    if (!await this.deps.executor?.confirmGameServerExit?.(room.id, previous)) {
+      throw new Error("Game server exit changed during rollback: " + room.id);
     }
-    task.nextAttempt = undefined;
-    if (this.canLaunchMatchTask(task)) {
-      task.attempt = next;
-      task.prepare = Promise.resolve().then(() => this.prepareRegisteredGameServer(task, task.plan!, next))
-        .catch(error => this.handleGameServerPreparationFailure(room.id, error, next));
-    }
-    return reserved;
+    if (!this.canLaunchMatchTask(task)) return undefined;
+    return this.registerGameServerAttempt(rooms, room, next, previous);
   }
 
-  private async serverExitFailureCause(matchId: string, attempt?: GameServerAttempt): Promise<"server_quit" | "other"> {
-    const evidence = await this.checkpointShutdownEvidence(matchId, attempt);
+  private async serverExitFailureCause(
+    matchId: string, attempt?: GameServerAttempt, checkpointAbsence = true,
+  ): Promise<"server_quit" | "other"> {
+    const evidence = await this.checkpointShutdownEvidence(matchId, attempt, checkpointAbsence);
     return evidence?.quit?.matchId === gameServerRecordKey(matchId, attempt) ? "server_quit" : "other";
   }
 
-  private async checkpointShutdownEvidence(matchId: string, attempt?: GameServerAttempt): Promise<ShutdownEvidence | undefined> {
+  private async checkpointShutdownEvidence(
+    matchId: string, attempt: GameServerAttempt | undefined, checkpointAbsence: boolean,
+  ): Promise<ShutdownEvidence | undefined> {
     const records = this.deps.records;
     if (!records?.readShutdownEvidence || !records.saveShutdownEvidence) return undefined;
     const gameKey = gameServerRecordKey(matchId, attempt);
@@ -2349,8 +2577,9 @@ export class MatchmakingService {
     const saved = pending?.value ?? await records.readShutdownEvidence(matchId, attempt);
     if (saved && (saved.quit || (!saved.get5LogPending && !saved.unverifiedObservationFiles))) return saved;
     const evidence = await this.deps.executor?.collectShutdownEvidence?.(matchId, attempt);
-    if (evidence) await this.persistShutdownEvidence({ matchId, attempt, value: evidence });
-    else if (saved) throw new Error("Shutdown evidence cannot be completed: " + matchId);
+    if (evidence) {
+      if (evidence.quit || checkpointAbsence) await this.persistShutdownEvidence({ matchId, attempt, value: evidence });
+    } else if (saved) throw new Error("Shutdown evidence cannot be completed: " + matchId);
     return evidence;
   }
 
@@ -2372,89 +2601,165 @@ export class MatchmakingService {
     if (errors.length) throw new GameServerShutdownRetryError(errors, "Failed to save pending shutdown evidence");
   }
 
-  private async hasPendingServerExit(matchId: string, attempt?: GameServerAttempt): Promise<boolean> {
+  private async hasPendingServerExit(
+    matchId: string, attempt: GameServerAttempt | undefined, includeRunningTask: boolean,
+  ): Promise<boolean> {
     const records = this.deps.records;
     const gameKey = gameServerRecordKey(matchId, attempt);
     return Boolean(await records?.readServerExitReport?.(matchId, attempt) ||
       await records?.readServerExitObservation?.(matchId, attempt)) ||
-      this.serverExitTasks.has(gameKey) || this.pendingServerExitReports.has(gameKey);
+      this.pendingServerExitReports.has(gameKey) || (includeRunningTask && this.serverExitTasks.has(gameKey));
   }
 
-  private async hasServerExitToSettle(matchId: string, attempt?: GameServerAttempt): Promise<boolean> {
-    if (await this.hasPendingServerExit(matchId, attempt)) return true;
+  private async hasServerExitToSettle(
+    matchId: string, attempt?: GameServerAttempt, { includeRunningTask = true }: { includeRunningTask?: boolean } = {},
+  ): Promise<boolean> {
+    if (await this.hasPendingServerExit(matchId, attempt, includeRunningTask)) return true;
     const records = this.deps.records;
     if (!records?.saveServerExitReport || !records.readServerExitReport || !this.deps.executor?.readUnreportedNormalServerExitReport) return false;
     const report = await this.deps.executor.readUnreportedNormalServerExitReport(matchId, this.now(), attempt);
-    if (await this.hasPendingServerExit(matchId, attempt)) return true;
-    if (!report) return false;
-    await records.saveServerExitReport(matchId, report, attempt);
-    return true;
+    if (report?.get5Result.status !== "normal") return this.hasPendingServerExit(matchId, attempt, includeRunningTask);
+    const gameKey = gameServerRecordKey(matchId, attempt);
+    if (!this.acceptsServerExitResults(matchId) || this.serverExitFailures.has(gameKey)) return false;
+    this.queueServerExitReport(gameKey, matchId, report, attempt, { resultOnly: true });
+    return Boolean(await this.persistServerExitReport(matchId, attempt));
+  }
+
+  private async readServerExitForSettlement(
+    matchId: string, attempt?: GameServerAttempt,
+  ): Promise<MatchServerExitReport | undefined> {
+    const records = this.deps.records;
+    const gameKey = gameServerRecordKey(matchId, attempt);
+    if (this.pendingServerExitReports.has(gameKey)) return this.persistServerExitReport(matchId, attempt);
+    const saved = await records?.readServerExitReport?.(matchId, attempt);
+    if (saved) return saved;
+
+    const observation = await records?.readServerExitObservation?.(matchId, attempt);
+    const incoming = this.pendingServerExitReports.get(gameKey);
+    if (!observation || incoming?.value.get5Result.status === "normal") {
+      return incoming && this.persistServerExitReport(matchId, attempt);
+    }
+    if (!this.deps.executor?.readObservedServerExitReport) throw new Error("Cannot assemble observed server exit: " + matchId);
+    const report = await this.deps.executor.readObservedServerExitReport(observation);
+    this.queueServerExitReport(gameKey, matchId, report, attempt);
+    return this.persistServerExitReport(matchId, attempt);
+  }
+
+  private queueServerExitReport(
+    gameKey: string, matchId: string, report: MatchServerExitReport, attempt?: GameServerAttempt,
+    { resultOnly = false }: { resultOnly?: boolean } = {},
+  ): void {
+    const queued = this.pendingServerExitReports.get(gameKey);
+    const improveResult = improvesServerExitReport(report, queued?.value);
+    const observeExit = !resultOnly && !queued?.exitInfoObserved;
+    if (queued && !improveResult && !observeExit) return;
+
+    const value = structuredClone(queued && !improveResult ? queued.value : report);
+    if (observeExit) value.exitInfo = structuredClone(report.exitInfo);
+    else if (queued?.exitInfoObserved) value.exitInfo = queued.value.exitInfo;
+    this.pendingServerExitReports.set(gameKey, {
+      matchId, attempt, value,
+      exitInfoObserved: observeExit || queued?.exitInfoObserved === true,
+      resultNeedsObservationTime: improveResult ? resultOnly : queued?.resultNeedsObservationTime === true,
+    });
   }
 
   private async persistServerExitReport(
-    matchId: string, report: MatchServerExitReport, attempt?: GameServerAttempt,
-  ): Promise<MatchServerExitReport> {
+    matchId: string, attempt?: GameServerAttempt,
+  ): Promise<MatchServerExitReport | undefined> {
     const gameKey = gameServerRecordKey(matchId, attempt);
-    const pending = this.pendingServerExitReports.get(gameKey) ?? { matchId, attempt, value: report };
-    this.pendingServerExitReports.set(gameKey, pending);
-    const saved = await this.deps.records?.readServerExitReport?.(matchId, attempt);
-    report = saved ?? pending.value;
-    await this.deps.records?.saveServerExitReport?.(matchId, report, attempt);
-    this.pendingServerExitReports.delete(gameKey);
-    return report;
+    const records = this.deps.records;
+    for (;;) {
+      const pending = this.pendingServerExitReports.get(gameKey);
+      if (!pending) return records?.readServerExitReport?.(matchId, attempt);
+      const recoveredGet5 = pending.resultNeedsObservationTime ? { exitInfoObserved: pending.exitInfoObserved } : undefined;
+      if (recoveredGet5) {
+        if (!recoveredGet5.exitInfoObserved && attempt) {
+          const observation = await records?.readServerExitObservation?.(matchId, attempt);
+          if (this.pendingServerExitReports.get(gameKey) !== pending) continue;
+          if (!this.acceptsServerExitResults(matchId) || this.serverExitFailures.has(gameKey)) return undefined;
+          // A Get5 result can precede every process exit checkpoint.
+          if (!observation) {
+            const confirmed = await this.deps.executor?.confirmGameServerExit?.(matchId, attempt);
+            if (this.pendingServerExitReports.get(gameKey) !== pending) continue;
+            if (!confirmed) throw new Error("Game server exit remains unconfirmed: " + matchId);
+          }
+        }
+        if (!this.acceptsServerExitResults(matchId) || this.serverExitFailures.has(gameKey)) return undefined;
+      }
+      const saved = await records?.saveServerExitReport?.(matchId, pending.value, attempt, recoveredGet5)
+        ?? await records?.readServerExitReport?.(matchId, attempt);
+      if (this.pendingServerExitReports.get(gameKey) !== pending) continue;
+      this.pendingServerExitReports.delete(gameKey);
+      return saved ?? pending.value;
+    }
   }
 
   private async flushPendingServerExitReports(): Promise<void> {
     const results = await Promise.allSettled([...this.pendingServerExitReports.values()].map(
-      ({ matchId, attempt, value }) => this.persistServerExitReport(matchId, value, attempt),
+      ({ matchId, attempt }) => this.persistServerExitReport(matchId, attempt),
     ));
     const errors = results.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
     if (errors.length) throw new AggregateError(errors, "Failed to save pending server exit reports");
   }
 
-  private scheduleServerExitRecovery(matchId: string, report: MatchServerExitReport, attempt?: GameServerAttempt): void {
-    const key = "server-exit:" + gameServerRecordKey(matchId, attempt);
+  private scheduleServerExitRecovery(
+    matchId: string, report: MatchServerExitReport | undefined, attempt?: GameServerAttempt,
+  ): void {
+    const gameKey = gameServerRecordKey(matchId, attempt);
+    const key = "server-exit:" + gameKey;
     if (this.staleCompensationAttempts.has(key)) return;
     this.scheduleStaleCompensationRetry(key, "Server exit completion", async () => {
-      const room = await this.completeMatchFromServerExit(matchId, report, attempt);
-      if (room && isServerManagedPhase(room.phase)) {
-        const current = (await this.deps.store.listRooms()).find(entry => entry.id === matchId);
-        if (current && sameGameServerAttempt(current.gameServerAttempt, attempt)) {
-          throw new Error("Server exit settlement remains pending: " + matchId);
-        }
+      const pending = this.pendingServerExitReports.has(gameKey);
+      const settled = await this.completeMatchFromServerExit(matchId, pending ? undefined : report, attempt);
+      if (settled && !isServerManagedPhase(settled.phase)) return;
+      const current = (await this.deps.store.listRooms()).find(entry => entry.id === matchId);
+      if (current && isServerManagedPhase(current.phase) && this.roomMatchesServerExit(current, attempt)) {
+        throw new Error("Server exit settlement remains pending: " + matchId);
       }
-    }, 60000);
+    }, report ? 60000 : 1000);
   }
 
   private async repairCommittedMatchRoom(
     rooms: MatchRoomRecord[],
     room: MatchRoomRecord,
-    completedAt: string,
+    committed: Pick<CompletedMatchRecord, "plan" | "result">,
     options: { discardDatabaseBackup: boolean },
   ): Promise<CommittedMatchRepair | undefined> {
+    const completedAt = committed.result.completedAt;
     const { failureCause: _failureCause, ...committedRoom } = room;
     const completed: MatchRoomRecord = {
       ...committedRoom,
       phase: "completed",
       terminalStateAt: completedAt,
     };
+    const stopped = Symbol("service shutdown before match completion");
     try {
-      await this.deps.store.saveRooms(rooms.map((candidate) => (candidate.id === room.id ? completed : candidate)));
+      await this.deps.store.saveRooms(rooms.map(candidate => candidate.id === room.id ? completed : candidate), {
+        durable: true,
+        beforeReplace: () => {
+          if (room.phase !== "completed" && !this.acceptsServerExitResults()) throw stopped;
+        },
+      });
     } catch (error) {
-      process.stderr.write(`Failed to persist completed match room ${room.id}: ${error instanceof Error ? error.message : String(error)}\n`);
+      if (error !== stopped) process.stderr.write(`Failed to persist completed match room ${room.id}: ${String(error)}\n`);
       return undefined;
     }
     this.clearReadyTimeout(room.id);
     this.clearMapReveal(room.id);
+    try { this.assertDemosSettled(room.id, room.gameServerAttempt); }
+    catch { return { room: completed, cleanupComplete: false, demoPending: true }; }
     try {
+      this.applyCompletedPlayerPolicy(room.id, committed);
       await this.unlockPartyForRoom(completed, completedAt, { playerPolicyApplied: true });
     } catch (error) {
-      process.stderr.write(`Failed to unlock completed match party ${room.id}: ${error instanceof Error ? error.message : String(error)}\n`);
       try {
-        await this.deps.store.saveRooms(rooms);
-      } catch (rollbackError) {
-        process.stderr.write(`Failed to roll back completed match room ${room.id}: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}\n`);
+        const pending = await this.deps.store.listPendingBackupCleanupMatchIds();
+        await this.deps.store.savePendingBackupCleanupMatchIds([...new Set([...pending, room.id])]);
+      } catch (indexError) {
+        process.stderr.write(`Failed to persist completed cleanup index for ${room.id}: ${String(indexError)}\n`);
       }
+      process.stderr.write(`Completed match policy or unlock remains pending for ${room.id}: ${String(error)}\n`);
       return undefined;
     }
     let cleanupComplete = options.discardDatabaseBackup
@@ -2487,33 +2792,30 @@ export class MatchmakingService {
     room: MatchRoomRecord,
     committed: Pick<CompletedMatchRecord, "plan" | "result" | "completionEventPublished">,
   ): Promise<CommittedMatchReconciliation | undefined> {
-    try { this.assertDemosSettled(room.id, room.gameServerAttempt); }
+    if (room.phase !== "completed" && !this.acceptsServerExitResults(room.id)) return { room, retryRequired: true };
+    try { this.assertDemosPrepared(room.id, room.gameServerAttempt); }
     catch { return { room, retryRequired: true }; }
-    try {
-      this.applyCompletedPlayerPolicy(room.id, committed);
-    } catch (error) {
-      try {
-        const pending = await this.deps.store.listPendingBackupCleanupMatchIds();
-        await this.deps.store.savePendingBackupCleanupMatchIds([...new Set([...pending, room.id])]);
-      } catch (indexError) {
-        process.stderr.write(`Failed to persist completed player policy cleanup index for ${room.id}: ${String(indexError)}\n`);
-      }
-      process.stderr.write(`Completed player policy remains pending for ${room.id}: ${String(error)}\n`);
-      return { room, retryRequired: true };
-    }
     const dev = committed.plan.dev === true;
+    let roomAfterRollback = room;
     if (dev && !committed.completionEventPublished) {
-      const restoreError = await this.restoreMatchDatabase(room.id, { preserveBackup: true });
-      if (restoreError) return { room, retryRequired: true };
+      try {
+        const restored = await this.restoreTerminalMatchDatabase(rooms, room);
+        if (!restored) return { room, retryRequired: true };
+        roomAfterRollback = restored;
+      } catch (error) {
+        process.stderr.write(`Failed to save dev match database rollback for ${room.id}: ${String(error)}\n`);
+        return { room, retryRequired: true };
+      }
     }
 
     const repaired = await this.repairCommittedMatchRoom(
       rooms,
-      { ...room, matchPolicy: committed.plan.matchPolicy },
-      committed.result.completedAt,
+      { ...roomAfterRollback, matchPolicy: committed.plan.matchPolicy },
+      committed,
       { discardDatabaseBackup: !dev },
     );
     if (!repaired) return undefined;
+    if (repaired.demoPending) return { room: repaired.room, retryRequired: true };
     if (!committed.completionEventPublished) {
       try {
         await this.emit(
@@ -3065,7 +3367,24 @@ export class MatchmakingService {
     }
     process.stderr.write("Match preparation failed: " + JSON.stringify(details) + "\n");
     this.clearReadyTimeout(matchId);
+    const task = this.matchTasks.get(matchId);
+    if (stage === "server_preparation" && attempt && task && this.mapRevealTimers.has(matchId)) {
+      task.resumeMapReveal = true;
+    }
     this.clearMapReveal(matchId);
+    if (stage === "server_preparation" && attempt && task) {
+      if (attempt.number === 1 && sameGameServerAttempt(task.nextAttempt, attempt)) {
+        this.scheduleStaleCompensationRetry("server-reservation:" + attempt.id, "First game server reservation", async () => {
+          await task.prepare;
+          await this.trackCleanup(this.reserveFirstGameServerAttempt(matchId, task));
+        });
+        return;
+      }
+      if (sameGameServerAttempt(task.attempt, attempt)) {
+        this.scheduleServerExitRecovery(matchId, undefined, attempt);
+        return;
+      }
+    }
     this.scheduleInterruptedMatchRecovery(matchId, attempt, "Match preparation recovery");
   }
 
@@ -3097,21 +3416,10 @@ export class MatchmakingService {
           const saved = await this.readSavedMatchPlan(room.id);
           const plan = saved?.map === finalMap ? saved : await this.buildMatchPlan(preparing, finalMap);
           if (plan !== saved) await this.deps.records?.saveMatchPlan(plan);
-          const attempt = await this.enqueueMutation(async () => {
-            const current = await this.deps.store.listRooms();
-            const target = current.find((entry) => entry.id === room.id);
-            if (!this.canLaunchMatchTask(task) || target?.phase !== "server_prepare" ||
-                target.databaseWriteStarted || target.gameServerAttempt) return undefined;
-            await this.assertNoUnresolvedFailedDatabaseBackups(current, room.id);
-            const first: GameServerAttempt = { id: randomUUID(), number: 1 };
-            await this.registerGameServerAttempt(current, target, first);
-            task.plan = plan;
-            task.attempt = first;
-            return first;
-          });
-          if (attempt) await this.prepareRegisteredGameServer(task, plan, attempt);
+          task.plan = plan;
+          await this.reserveFirstGameServerAttempt(room.id, task);
         } catch (error) {
-          this.handleGameServerPreparationFailure(room.id, error, task.attempt);
+          this.handleGameServerPreparationFailure(room.id, error, task.nextAttempt);
         }
       });
       void task.prepare.catch((error: unknown) => process.stderr.write(`Match task failed: ${String(error)}\n`));
@@ -3132,22 +3440,58 @@ export class MatchmakingService {
     this.schedulePreparationFailureRecovery(matchId, "server_preparation", error, attempt);
   }
 
+  private reserveFirstGameServerAttempt(matchId: string, task: MatchTask): Promise<void> {
+    return this.enqueueMutation(async () => {
+      const rooms = await this.deps.store.listRooms();
+      const room = rooms.find(entry => entry.id === matchId);
+      if (!this.canLaunchMatchTask(task) || this.matchTasks.get(matchId) !== task || task.attempt ||
+          room?.phase !== "server_prepare") return;
+      if ((room.databaseWriteStarted || room.gameServerAttempt) &&
+          (!task.nextAttempt || !sameGameServerAttempt(room.gameServerAttempt, task.nextAttempt))) return;
+      if (await this.deps.records?.readCompletedMatch?.(matchId)) {
+        this.scheduleCommittedMatchRecovery(matchId);
+        return;
+      }
+      await this.assertNoUnresolvedFailedDatabaseBackups(rooms, matchId);
+      if (!this.canLaunchMatchTask(task)) return;
+      const first = task.nextAttempt ??= { id: randomUUID(), number: 1 };
+      await this.registerGameServerAttempt(rooms, room, first);
+      if (await this.deps.records?.readCompletedMatch?.(matchId)) {
+        this.scheduleCommittedMatchRecovery(matchId);
+        return;
+      }
+      this.dispatchRegisteredGameServer(task, first);
+    });
+  }
+
   private async registerGameServerAttempt(
-    rooms: MatchRoomRecord[], room: MatchRoomRecord, attempt: GameServerAttempt,
+    rooms: MatchRoomRecord[], room: MatchRoomRecord, attempt: GameServerAttempt, previous?: GameServerAttempt,
   ): Promise<MatchRoomRecord> {
-    const reserved: MatchRoomRecord = { ...room, gameServerAttempt: attempt, databaseWriteStarted: true };
+    const databaseWriteStarted = previous === undefined;
+    const reserved: MatchRoomRecord = { ...room, gameServerAttempt: attempt, gameServerRetryFrom: previous, databaseWriteStarted };
     try {
       await this.deps.store.saveRooms(rooms.map(entry => entry.id === room.id ? reserved : entry), { durable: true });
     } catch (error) {
       const persisted = await this.deps.store.listRooms();
       const current = persisted.find(entry => entry.id === room.id);
-      if (current?.gameServerAttempt?.id !== attempt.id || current.gameServerAttempt.number !== attempt.number ||
-          current.databaseWriteStarted !== true) throw error;
+      if (!current || !sameGameServerAttempt(current.gameServerAttempt, attempt) ||
+          !sameGameServerAttempt(current.gameServerRetryFrom, previous) || current.databaseWriteStarted !== databaseWriteStarted) throw error;
       // A failed directory sync may leave the candidate visible before it is durable.
       await this.deps.store.saveRooms(persisted, { durable: true });
       return current;
     }
     return reserved;
+  }
+
+  private dispatchRegisteredGameServer(task: MatchTask, attempt: GameServerAttempt): boolean {
+    const plan = task.plan;
+    if (!plan || !this.canLaunchMatchTask(task) || this.matchTasks.get(plan.id) !== task ||
+        !sameGameServerAttempt(task.nextAttempt, attempt)) return false;
+    task.attempt = attempt;
+    task.nextAttempt = undefined;
+    task.prepare = Promise.resolve().then(() => this.prepareRegisteredGameServer(task, plan, attempt))
+      .catch(error => this.handleGameServerPreparationFailure(plan.id, error, attempt));
+    return true;
   }
 
   private async prepareRegisteredGameServer(task: MatchTask, plan: MatchPlan, attempt: GameServerAttempt): Promise<void> {
@@ -3165,6 +3509,10 @@ export class MatchmakingService {
       await this.deps.store.saveRooms(rooms.map(entry => entry.id === room.id ? connected : entry));
       await this.deps.records?.saveStatus(room.id, { phase: "connect", connect });
       if (!this.canLaunchMatchTask(task)) return;
+      if (task.resumeMapReveal) {
+        this.scheduleMapReveal(connected);
+        delete task.resumeMapReveal;
+      }
       await this.emit({ type: "connect_ready", matchId: room.id, accountIds: this.roomAudience(connected), connect }, room.id);
     });
   }
@@ -3225,8 +3573,7 @@ export class MatchmakingService {
       if (player.kind !== "human" || typeof before !== "number" || !Number.isFinite(before)) return player;
       const after = await lookupRankmeScore(this.deps.rankme!, player.steam64);
       if (after.status !== "found") throw new Error("rankme final score unavailable");
-      const rankmeScore = after.score;
-      return { ...player, rankmeScore, rankmeScoreDelta: rankmeScore - before };
+      return { ...player, rankmeScore: after.score, rankmeScoreDelta: after.score - before };
     }));
   }
 
@@ -3241,13 +3588,67 @@ export class MatchmakingService {
     }
   }
 
+  private retryRollbackCompleted(matchId: string, attempt?: GameServerAttempt): boolean {
+    const task = this.matchTasks.get(matchId);
+    return Boolean(attempt && task?.nextAttempt && sameGameServerAttempt(task.attempt, attempt));
+  }
+
+  private async assertMatchDatabaseRestoreSafe(matchId: string, rooms: MatchRoomRecord[], attempt?: GameServerAttempt): Promise<void> {
+    const backupTime = Date.parse(await this.deps.databaseBackup?.createdAt?.(matchId) ?? "");
+    for (const candidate of rooms) {
+      if (candidate.id === matchId) continue;
+      // The committed record remains authoritative when room reconciliation fails.
+      // Read failures must retain the backup instead of allowing an older restore.
+      const committed = await this.deps.records?.readCompletedMatch(candidate.id);
+      const completedAt = committed?.result.completedAt
+        ?? (candidate.phase === "completed" ? candidate.terminalStateAt : undefined);
+      const completed = !!committed || candidate.phase === "completed";
+      if ((completed && !(Date.parse(completedAt ?? "") < backupTime))
+        || (!completed && candidate.databaseWriteStarted !== false && isServerManagedPhase(candidate.phase))) {
+        throw new Error(`Database restore blocked by conflicting match ${candidate.id}`);
+      }
+    }
+    if (attempt && !await this.deps.executor?.confirmGameServerExit?.(matchId, attempt)) {
+      throw new Error("Game server exit remains unconfirmed before database restore: " + matchId);
+    }
+  }
+
+  private async restoreTerminalMatchDatabase(
+    rooms: MatchRoomRecord[],
+    room: MatchRoomRecord,
+    { allowMissingBackup = false, beforeImport }: {
+      allowMissingBackup?: boolean;
+      beforeImport?: () => Promise<boolean>;
+    } = {},
+  ): Promise<MatchRoomRecord | undefined> {
+    const gameKey = gameServerRecordKey(room.id, room.gameServerAttempt);
+    if (!this.pendingTerminalRollbackCheckpoints.has(gameKey)) {
+      if (room.databaseWriteStarted === false || !this.deps.databaseBackup ||
+          (allowMissingBackup && !await this.databaseBackupExists(room.id))) return room;
+      if (!this.retryRollbackCompleted(room.id, room.gameServerAttempt) &&
+          !await this.restoreMatchDatabase(room.id, { beforeImport })) return undefined;
+      // Keep the successful import if saving the checkpoint has to be retried.
+      this.pendingTerminalRollbackCheckpoints.add(gameKey);
+    }
+    const checkpoint = asRolledBackRoom(room);
+    const roomIndex = rooms.findIndex(entry => entry.id === room.id);
+    const updatedRooms = rooms.slice();
+    updatedRooms[roomIndex] = checkpoint;
+    await this.deps.store.saveRooms(updatedRooms, { durable: true });
+    rooms[roomIndex] = checkpoint;
+    this.pendingTerminalRollbackCheckpoints.delete(gameKey);
+    return checkpoint;
+  }
+
   private async restoreMatchDatabase(
     matchId: string,
-    { deferForServerExit, ...options }: { preserveBackup?: boolean; deferForServerExit?: boolean } = {},
-    allowRetrySnapshot = false,
-  ): Promise<string | typeof SERVER_EXIT_PENDING | undefined> {
-    if (!this.deps.databaseBackup) return undefined;
-    const window = allowRetrySnapshot ? Symbol() : undefined;
+    { beforeImport, allowSnapshotReads = false }: {
+      beforeImport?: () => Promise<boolean>;
+      allowSnapshotReads?: boolean;
+    } = {},
+  ): Promise<boolean> {
+    if (!this.deps.databaseBackup) return true;
+    const window = allowSnapshotReads ? Symbol() : undefined;
     if (window) {
       this.activeRetryRollback = window;
       for (const notify of this.retryRollbackReaders) notify(window);
@@ -3256,40 +3657,15 @@ export class MatchmakingService {
       const rooms = await this.deps.store.listRooms();
       const room = rooms.find((candidate) => candidate.id === matchId);
       const attempt = room?.gameServerAttempt;
-      this.assertDemosSettled(matchId, attempt);
-      if (room?.databaseWriteStarted === false) return undefined;
-      const backupTime = Date.parse(await this.deps.databaseBackup.createdAt?.(matchId) ?? "");
-      for (const candidate of rooms) {
-        if (candidate.id === matchId) continue;
-        // The committed record remains authoritative when room reconciliation fails.
-        // Read failures must retain the backup instead of allowing an older restore.
-        const committed = await this.deps.records?.readCompletedMatch(candidate.id);
-        const completedAt = committed?.result.completedAt
-          ?? (candidate.phase === "completed" ? candidate.terminalStateAt : undefined);
-        const completed = !!committed || candidate.phase === "completed";
-        if ((completed && !(Date.parse(completedAt ?? "") < backupTime))
-          || (!completed && candidate.databaseWriteStarted !== false && isServerManagedPhase(candidate.phase))) {
-          throw new Error(`Database restore blocked by conflicting match ${candidate.id}`);
-        }
-      }
-      if (attempt && !await this.deps.executor?.confirmGameServerExit?.(matchId, attempt)) {
-        throw new Error("Game server exit remains unconfirmed before database restore: " + matchId);
-      }
-      const beforeImport = deferForServerExit ? async () => {
-        try {
-          return !await this.hasServerExitToSettle(matchId, attempt);
-        } catch (error) {
-          process.stderr.write("Failed to check server exit before database restore for " + matchId + ": " + String(error) + "\n");
-          return false;
-        }
-      } : undefined;
-      if (beforeImport && !await beforeImport()) return SERVER_EXIT_PENDING;
-      const outcome = await this.deps.databaseBackup.restore(matchId, options, beforeImport);
-      return outcome === "deferred" ? SERVER_EXIT_PENDING : undefined;
+      this.assertDemosPrepared(matchId, attempt);
+      if (room?.databaseWriteStarted === false || this.retryRollbackCompleted(matchId, attempt)) return true;
+      await this.assertMatchDatabaseRestoreSafe(matchId, rooms, attempt);
+      const outcome = await this.deps.databaseBackup.restore(matchId, { preserveBackup: true }, beforeImport);
+      return outcome !== "deferred";
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       process.stderr.write(`Failed to restore mysql backup for ${matchId}: ${message}\n`);
-      return message;
+      return false;
     } finally {
       if (window) this.activeRetryRollback = undefined;
     }
@@ -3334,7 +3710,9 @@ export class MatchmakingService {
     const attempt = room?.gameServerAttempt;
     this.assertDemosSettled(matchId, attempt);
     if (room) {
-      if (await this.deps.records?.readCompletedMatch?.(matchId)) throw new Error("Cannot delete authoritative completed match");
+      if (!this.interruptedMatchIds.has(matchId) && await this.deps.records?.readCompletedMatch?.(matchId)) {
+        throw new Error("Cannot delete authoritative completed match");
+      }
       this.applyFailedPlayerPolicy(room);
     }
     // Keep the attempt directory index until its game-side artifacts have been removed.
@@ -3538,8 +3916,10 @@ export class MatchmakingService {
   }
 
   private hasInterruptedMatchRecovery(matchId: string, attempt?: GameServerAttempt): boolean {
-    return this.staleCompensationAttempts.has(interruptedRecoveryKey(matchId, attempt)) ||
-      this.staleCompensationAttempts.has(interruptedRecoveryKey(matchId));
+    return Boolean(this.matchTasks.get(matchId)?.nextAttempt) ||
+      this.staleCompensationAttempts.has(interruptedRecoveryKey(matchId, attempt)) ||
+      this.staleCompensationAttempts.has(interruptedRecoveryKey(matchId)) ||
+      this.staleCompensationAttempts.has("server-exit:" + gameServerRecordKey(matchId, attempt));
   }
 
   private scheduleMapReveal(room: MatchRoomRecord): void {
@@ -3557,9 +3937,8 @@ export class MatchmakingService {
   }
 
   private scheduleMapRevealRetry(roomId: string, revealAt: string, attempt?: GameServerAttempt): void {
-    if (this.backgroundTasksStopping) return;
-    if (this.hasInterruptedMatchRecovery(roomId, attempt)) return;
-    if (this.shutdownRequested) return;
+    if (this.backgroundTasksStopping || this.shutdownRequested) return;
+    if (this.deferMapRevealDuringRecovery(roomId, attempt ?? this.matchTasks.get(roomId)?.attempt)) return;
     this.clearMapReveal(roomId);
     const timeout = this.setTimeoutFn(() => {
       void this.trackCleanup(this.retryMapReveal(roomId, revealAt));
@@ -3637,7 +4016,7 @@ export class MatchmakingService {
       // After shutdown succeeds, retries must finish the irreversible cleanup even after reconnect.
       const shutdown = await requestShutdown.call(this.deps.executor, room.id, attempt);
       if (shutdown === "exit_report_pending") {
-        this.scheduleInterruptedMatchRecovery(room.id, attempt, "Map reveal server exit");
+        this.scheduleServerExitRecovery(room.id, undefined, attempt);
         return false;
       }
       if (shutdown !== "stopped" && shutdown !== "not_observed") {
@@ -3647,7 +4026,16 @@ export class MatchmakingService {
     }
 
     await this.deps.executor?.stopGameServerPresence?.(room.id, attempt);
-    await this.settleDemosOutsideMutation(room.id, attempt);
+    await this.prepareDemosOutsideMutation(room.id, attempt);
+    return !room.gameServerRetryFrom || await this.hasObservedRetryAttempt(room);
+  }
+
+  private deferMapRevealDuringRecovery(roomId: string, attempt?: GameServerAttempt): boolean {
+    if (!this.hasInterruptedMatchRecovery(roomId, attempt) &&
+        !this.serverExitTasks.has(gameServerRecordKey(roomId, attempt))) return false;
+    const task = this.matchTasks.get(roomId);
+    if (task && this.canLaunchMatchTask(task)) task.resumeMapReveal = true;
+    this.clearMapReveal(roomId);
     return true;
   }
 
@@ -3656,7 +4044,6 @@ export class MatchmakingService {
     return this.enqueueMutation(async () => {
       const rooms = await this.deps.store.listRooms();
       const room = rooms.find((candidate) => candidate.id === roomId);
-      if (this.hasInterruptedMatchRecovery(roomId, room?.gameServerAttempt)) return;
       if (!room
         || (room.phase !== "map_randomizing" && room.phase !== "server_prepare" && room.phase !== "connect")
         || room.mapSelection?.revealAt !== revealAt) {
@@ -3664,6 +4051,7 @@ export class MatchmakingService {
         this.serverFailureCleanupReveals.delete(roomId);
         return;
       }
+      if (this.deferMapRevealDuringRecovery(room.id, room.gameServerAttempt)) return;
       if (Date.parse(this.now()) < Date.parse(revealAt)) { this.scheduleMapReveal(room); return; }
       const cleanupAlreadyStarted = this.serverFailureCleanupReveals.get(roomId) === revealAt;
       if (cleanupAlreadyStarted || this.roomAudience(room).every((id) => this.isConfirmedOffline(id))) {
@@ -3688,13 +4076,13 @@ export class MatchmakingService {
       const eligibleRoom = await this.enqueueMutation(async () => {
         const rooms = await this.deps.store.listRooms();
         const room = rooms.find((candidate) => candidate.id === roomId);
-        if (this.hasInterruptedMatchRecovery(roomId, room?.gameServerAttempt)) return undefined;
         if (!room
           || !isServerManagedPhase(room.phase)
           || room.mapSelection?.revealAt !== revealAt) {
           this.clearMapReveal(roomId);
           return undefined;
         }
+        if (this.deferMapRevealDuringRecovery(room.id, room.gameServerAttempt)) return undefined;
         if (await this.reconcileCommittedMatchIfPresent(rooms, room)) {
           this.serverFailureCleanupReveals.delete(roomId);
           return undefined;
@@ -3735,23 +4123,42 @@ export class MatchmakingService {
           return;
         }
 
-        const deferToServerExit = () => this.scheduleInterruptedMatchRecovery(room.id, room.gameServerAttempt, "Map reveal server exit");
-        if (await this.hasServerExitToSettle(room.id, room.gameServerAttempt)) return deferToServerExit();
-        const failureCause = await this.serverExitFailureCause(room.id, room.gameServerAttempt);
+        const attempt = room.gameServerAttempt;
+        const gameKey = gameServerRecordKey(room.id, attempt);
+        const deferToServerExit = () => this.scheduleServerExitRecovery(room.id, undefined, attempt);
+        const failure = this.serverExitFailures.get(gameKey);
+        if (!failure && await this.hasServerExitToSettle(room.id, attempt)) return deferToServerExit();
+        const failureCause = failure?.cause ?? await this.serverExitFailureCause(room.id, attempt);
 
-        // Completion commit and rollback/failure transition share this queue, so either wins atomically.
-        if (room.databaseWriteStarted !== false) {
-          const backupExists = await this.databaseBackupExists(room.id);
-          if (!this.deps.databaseBackup || !backupExists) {
-            throw new Error(`Cannot safely fail server-managed match ${room.id}: required mysql backup is unavailable`);
-          }
-          const restoreError = await this.restoreMatchDatabase(room.id, { preserveBackup: true, deferForServerExit: true });
-          if (restoreError === SERVER_EXIT_PENDING) return deferToServerExit();
-          if (restoreError) throw new Error(`Cannot safely fail server-managed match ${room.id}: ${restoreError}`);
+        if (room.databaseWriteStarted !== false && !this.pendingTerminalRollbackCheckpoints.has(gameKey) &&
+            !await this.databaseBackupExists(room.id)) {
+          throw new Error(`Cannot safely fail server-managed match ${room.id}: required mysql backup is unavailable`);
         }
-        if (await this.hasPendingServerExit(room.id, room.gameServerAttempt)) return deferToServerExit();
 
-        await this.failMatchRoom(rooms, room, "match_failed", undefined, undefined, failureCause);
+        let exitPending = false;
+        const authorizeFailure = async () => {
+          if (this.serverExitFailures.has(gameKey)) return this.acceptsServerExitResults();
+          try {
+            exitPending = await this.hasServerExitToSettle(room.id, attempt) ||
+              this.pendingServerExitReports.has(gameKey) || this.serverExitTasks.has(gameKey);
+          } catch (error) {
+            process.stderr.write(`Failed to check server exit before database restore for ${room.id}: ${String(error)}\n`);
+            // Keep the offline cleanup responsible for retrying the evidence read.
+            return false;
+          }
+          if (exitPending || !this.acceptsServerExitResults()) return false;
+          this.rememberServerExitFailure(gameKey, { report: undefined, cause: failureCause, terminal: true });
+          return true;
+        };
+        let restored = await this.restoreTerminalMatchDatabase(rooms, room, { beforeImport: authorizeFailure });
+        // A skipped import leaves the failure to be authorized here.
+        if (restored && !this.serverExitFailures.has(gameKey) && !await authorizeFailure()) restored = undefined;
+        if (exitPending) return deferToServerExit();
+        if (!this.acceptsServerExitResults()) return;
+        if (!restored) throw new Error(`Database rollback remains pending for ${room.id}`);
+
+        const failed = await this.failMatchRoom(rooms, asRolledBackRoom(restored), "match_failed", undefined, undefined, failureCause);
+        if (isTerminalMatchPhase(failed.phase)) this.clearServerExitRecovery(gameKey);
         this.serverFailureCleanupReveals.delete(roomId);
       });
     });
@@ -3964,13 +4371,16 @@ export class MatchmakingService {
 
   private async deliverFailedMatchEvent(entry: MatchFailedEventOutboxEntry): Promise<void> {
     const room = (await this.deps.store.listRooms()).find(candidate => candidate.id === entry.matchId);
-    await this.settleDemosOutsideMutation(entry.matchId, room?.gameServerAttempt);
+    const completedResult = room?.gameServerAttempt && !this.interruptedMatchIds.has(entry.matchId) &&
+      await this.deps.records?.readCompletedMatch?.(entry.matchId);
+    await this.settleDemosOutsideMutation(entry.matchId, room?.gameServerAttempt, completedResult ? "normal" : "abnormal");
     await this.enqueueMutation(async () => {
       const pendingEvents = await this.deps.store.listPendingMatchFailedEvents();
       const currentEntry = pendingEvents.find((pending) => pending.eventId === entry.eventId);
       if (!currentEntry) return;
 
-      const committed = await this.deps.records?.readCompletedMatch?.(currentEntry.matchId);
+      const committed = this.interruptedMatchIds.has(currentEntry.matchId) ? undefined
+        : await this.deps.records?.readCompletedMatch?.(currentEntry.matchId);
       if (committed) {
         const rooms = await this.deps.store.listRooms();
         const room = rooms.find((candidate) => candidate.id === currentEntry.matchId);
@@ -4043,7 +4453,8 @@ export class MatchmakingService {
           await this.stopMatchTask(progress.room.id, { discardBackup: false });
           progress.completed.add("match_task");
         }
-        await this.settleDemosOutsideMutation(roomId, progress.room.gameServerAttempt);
+        const completedResult = attempt && await this.deps.records?.readCompletedMatch?.(roomId);
+        await this.settleDemosOutsideMutation(roomId, attempt, completedResult ? "normal" : "abnormal");
         let failedEventToDeliver: MatchFailedEventOutboxEntry | undefined;
         await this.enqueueMutation(async () => {
           const rooms = await this.deps.store.listRooms();
@@ -4136,8 +4547,9 @@ export class MatchmakingService {
     if (committed) return committed.room;
     if (this.shutdownRequested || !shouldContinue()) return room;
 
+    const gameKey = gameServerRecordKey(room.id, room.gameServerAttempt);
     if (isServerManagedPhase(room.phase) && this.deps.executor?.settleMatchDemos &&
-        !this.settledDemoMatchIds.has(gameServerRecordKey(room.id, room.gameServerAttempt))) {
+        !this.settledDemoMatchIds.has(gameKey) && !this.preparedDemoMatchIds.has(gameKey)) {
       const pending = await this.deps.store.listPendingBackupCleanupMatchIds();
       await this.deps.store.savePendingBackupCleanupMatchIds([...new Set([...pending, room.id])]);
       this.clearReadyTimeout(room.id); this.clearMapReveal(room.id);
@@ -4184,6 +4596,7 @@ export class MatchmakingService {
     if (room.partyId) this.clearPartyMatchmakingTimeout(room.partyId);
     this.clearReadyTimeout(room.id);
     this.clearMapReveal(room.id);
+    this.serverFailureCleanupReveals.delete(room.id);
     if (!this.failedMatchCleanups.has(room.id)) {
       this.failedMatchCleanups.set(room.id, {
         room,
@@ -4382,12 +4795,18 @@ export class MatchmakingService {
   }
 }
 
+function asRolledBackRoom(room: MatchRoomRecord): MatchRoomRecord {
+  // The predecessor has already been handled. Keep this attempt as the owner on recovery.
+  return { ...room, gameServerRetryFrom: undefined, databaseWriteStarted: false };
+}
+
 function asFailedRoom(
   room: MatchRoomRecord, terminalStateAt: string, failureCause: MatchFailureCause = "other",
 ): MatchRoomRecord & { terminalStateAt: string } {
   return {
     ...room,
     phase: "failed",
+    gameServerRetryFrom: undefined,
     terminalStateAt: room.phase === "failed" ? room.terminalStateAt ?? terminalStateAt : terminalStateAt,
     failureCause: room.phase === "failed" ? room.failureCause ?? "other" : failureCause,
   };
@@ -4395,15 +4814,6 @@ function asFailedRoom(
 
 function sameGameServerAttempt(left?: GameServerAttempt, right?: GameServerAttempt): boolean {
   return left?.id === right?.id && left?.number === right?.number;
-}
-
-function isUnexpectedServerExit(exit: GameServerExitInfo): boolean {
-  const stopSignals = [1, 2, 3, 15];
-  if (exit.startupFailure === "invalid_configuration" || exit.wrapperExitUnconfirmed ||
-      ["SIGHUP", "SIGINT", "SIGQUIT", "SIGTERM"].includes(exit.signal ?? "") ||
-      stopSignals.includes(exit.signalNumber ?? 0) || (exit.code !== null && stopSignals.includes(exit.code - 128))) return false;
-  return (exit.code === null ? exit.startupFailure === "before_engine_exec" : exit.code !== 0) ||
-    exit.signal !== null || exit.signalNumber !== undefined;
 }
 
 function interruptedRecoveryKey(matchId: string, attempt?: GameServerAttempt): string {
