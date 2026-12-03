@@ -1,8 +1,9 @@
 import { ArrowLeftOutlined } from "@ant-design/icons";
-import { Button, Pagination, Spin } from "antd";
+import { Button, Pagination, Segmented, Spin } from "antd";
 import { useLayoutEffect, useRef, type CSSProperties, type RefObject } from "react";
 import type { PlayerMatchHistoryDto, PlayerMatchHistoryEntryDto } from "../../../shared/types.js";
 import { useLanguage } from "../../../../language/react.js";
+import { MATCH_HISTORY_SEASONS, type MatchHistorySeason } from "../../../../shared/matchHistorySeasons.js";
 import { mapBadgeUrl } from "../mapAssets.js";
 
 interface MatchHistoryPageProps {
@@ -12,6 +13,7 @@ interface MatchHistoryPageProps {
   onBackHome: () => void;
   onOpenMatch: (matchId: string) => void;
   onPageChange: (page: number) => void;
+  onSeasonChange: (season: MatchHistorySeason) => void;
 }
 
 const MIN_RATING2_PROGRESS = 8;
@@ -172,9 +174,10 @@ function MatchHistoryRow({
   );
 }
 
-export function MatchHistoryPage({ history, loading, scrollTopRef, onBackHome, onOpenMatch, onPageChange }: MatchHistoryPageProps) {
+export function MatchHistoryPage({ history, loading, scrollTopRef, onBackHome, onOpenMatch, onPageChange, onSeasonChange }: MatchHistoryPageProps) {
   const { t } = useLanguage();
-  const matches = history?.matches ?? [];
+  const matches = loading ? [] : (history?.matches ?? []);
+  const season = history?.season;
   const tableWrapRef = useRef<HTMLDivElement | null>(null);
 
   useLayoutEffect(() => {
@@ -185,11 +188,20 @@ export function MatchHistoryPage({ history, loading, scrollTopRef, onBackHome, o
     };
   }, [scrollTopRef]);
 
-  function changePage(page: number) {
+  function scrollToTop() {
     const wrap = tableWrapRef.current;
     if (wrap) wrap.scrollTop = 0;
     scrollTopRef.current = 0;
+  }
+
+  function changePage(page: number) {
+    scrollToTop();
     onPageChange(page);
+  }
+
+  function changeSeason(nextSeason: MatchHistorySeason) {
+    scrollToTop();
+    onSeasonChange(nextSeason);
   }
 
   return (
@@ -198,6 +210,18 @@ export function MatchHistoryPage({ history, loading, scrollTopRef, onBackHome, o
       <section className="match-history-panel">
         <header className="match-history-header">
           <h1>{t("player.history.title")}</h1>
+          {season ? (
+            <Segmented<MatchHistorySeason>
+              options={MATCH_HISTORY_SEASONS.map((value) => ({
+                label: value,
+                value,
+                disabled: value === "S2" && season.current === "S1",
+              }))}
+              value={season.selected}
+              disabled={loading}
+              onChange={changeSeason}
+            />
+          ) : null}
         </header>
         <div className="match-history-table-wrap" ref={tableWrapRef}>
           {loading ? <Spin className="match-history-loading" /> : null}

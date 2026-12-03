@@ -6,6 +6,7 @@ import { ArrowLeftOutlined } from "@ant-design/icons";
 import type { AccountView } from "../../../accounts/accountTypes.js";
 import type { IntegrityProgress, IntegrityReport, MaintenanceStartResult, UpdateCheckResult, UpdateInstallResult } from "../../../desktop/updateTypes.js";
 import type { RankmeDisplay } from "../../../rankme/rankmeStandings.js";
+import type { MatchHistorySeasonQuery } from "../../../shared/matchHistorySeasons.js";
 import type {
   PlayerFriendDto,
   PlayerFriendListDto,
@@ -420,6 +421,7 @@ export function App() {
   const realtimeEventHandlerRef = useRef<(event: PlayerRealtimeEvent) => void>(() => undefined);
   const pendingMatchRoomViewIdRef = useRef<string | null>(null);
   const matchHistoryScrollTopRef = useRef(0);
+  const matchHistoryRequestIdRef = useRef(0);
   const matchHistoryResultRequestIdRef = useRef<number>(0);
 
   const api = window.playerApi;
@@ -532,6 +534,11 @@ export function App() {
     setServerClockOffsetMs((current) => updateServerClockOffset(current, serverNow, localNowMs));
   }
 
+  function invalidateMatchHistoryRequest() {
+    matchHistoryRequestIdRef.current += 1;
+    setMatchHistoryLoading(false);
+  }
+
   function invalidateMatchHistoryResultRequest() {
     matchHistoryResultRequestIdRef.current += 1;
   }
@@ -575,6 +582,7 @@ export function App() {
     const currentActiveRoom = getActiveMatchRoom(matchmaking);
     pendingMatchRoomViewIdRef.current = null;
     if (currentActiveRoom?.id !== requestedRoomId) return;
+    invalidateMatchHistoryRequest();
     invalidateMatchHistoryResultRequest();
     playMatchFoundSound(currentActiveRoom.id);
     setActiveView("match-room");
@@ -697,6 +705,7 @@ export function App() {
     setGate({ ...gate, generation: gate.generation + 1,
       ...((gate.state !== "update_required" && gate.code !== "maintenance_blocked") ? { state: "connection_failed" as const,
         code: error && typeof error === "object" && "code" in error && typeof error.code === "string" ? error.code : "service_unavailable" } : {}) });
+    invalidateMatchHistoryRequest();
     invalidateMatchHistoryResultRequest();
     setAccount(null);
     setFriends(emptyFriends);
@@ -759,6 +768,7 @@ export function App() {
       pendingMatchRoomViewIdRef.current = snapshotActiveRoom.id;
     } else if (activeMatchRoomIdRef.current) {
       pendingMatchRoomViewIdRef.current = null;
+      invalidateMatchHistoryRequest();
       setActiveView("home");
     }
     setMatchmaking((current) => {
@@ -996,6 +1006,7 @@ export function App() {
           };
         });
         if (!isTerminalMatchPhase(event.room.phase)) {
+          invalidateMatchHistoryRequest();
           setActiveView("match-room");
         }
         return;
@@ -1019,6 +1030,7 @@ export function App() {
           };
         });
         if (!isTerminalMatchPhase(event.room.phase)) {
+          invalidateMatchHistoryRequest();
           setActiveView("match-room");
         }
         return;
@@ -1047,6 +1059,7 @@ export function App() {
           phase: "completed",
         }));
         if (activeMatchRoomIdRef.current !== event.matchId) return;
+        invalidateMatchHistoryRequest();
         invalidateMatchHistoryResultRequest();
         if (event.result) {
           setMatchResult(event.result);
@@ -1077,6 +1090,7 @@ export function App() {
           phase: "failed",
         }));
         if (activeMatchRoomIdRef.current !== event.matchId) return;
+        invalidateMatchHistoryRequest();
         invalidateMatchHistoryResultRequest();
         setMatchResult(null);
         setMatchResultMatchId(null);
@@ -1167,16 +1181,19 @@ export function App() {
     }
   }
 
-  async function loadMatchHistory(player: MatchHistoryPlayer | null = null, page = 1) {
+  async function loadMatchHistory(player: MatchHistoryPlayer | null = null, page = 1, season?: MatchHistorySeasonQuery) {
+    const requestId = ++matchHistoryRequestIdRef.current;
     setMatchHistoryLoading(true);
     try {
-      const nextHistory = await api.listMatchHistory(player?.accountId, page);
+      const nextHistory = await api.listMatchHistory(player?.accountId, page, season);
+      if (requestId !== matchHistoryRequestIdRef.current) return;
       setMatchHistory(nextHistory);
       if (!player) setRankmeStanding(nextHistory.rankmeStanding);
     } catch (error) {
+      if (requestId !== matchHistoryRequestIdRef.current) return;
       message.error(displayError(error, t, "errors.matchHistoryLoadFailed"));
     } finally {
-      setMatchHistoryLoading(false);
+      if (requestId === matchHistoryRequestIdRef.current) setMatchHistoryLoading(false);
     }
   }
 
@@ -1189,7 +1206,7 @@ export function App() {
     setMatchHistory(null);
     matchHistoryScrollTopRef.current = 0;
     setActiveView("match-history");
-    await loadMatchHistory();
+    await loadMatchHistory(null, 1, "current");
   }
 
   async function openFriendMatchHistory(friend: PlayerFriendDto) {
@@ -1202,7 +1219,7 @@ export function App() {
     setMatchHistory(null);
     matchHistoryScrollTopRef.current = 0;
     setActiveView("match-history");
-    await loadMatchHistory(player);
+    await loadMatchHistory(player, 1, "current");
   }
 
   async function openMatchHistoryResult(matchId: string) {
@@ -1417,10 +1434,12 @@ export function App() {
   }
 
   async function logout() {
+    invalidateMatchHistoryRequest();
     invalidateMatchHistoryResultRequest();
     try {
       await window.playerApi.logout();
     } finally {
+      invalidateMatchHistoryRequest();
       setAccount(null);
       resolvedFriendRequestIds.current.clear();
       resolvedPartyInvitationIds.current.clear();
@@ -1758,6 +1777,7 @@ export function App() {
   }
 
   function backFromMatchHistory() {
+    invalidateMatchHistoryRequest();
     setActiveView(activeMatchRoom ? "match-room" : "home");
   }
 
@@ -1779,7 +1799,8 @@ export function App() {
           scrollTopRef={matchHistoryScrollTopRef}
           onBackHome={backFromMatchHistory}
           onOpenMatch={(matchId) => void openMatchHistoryResult(matchId)}
-          onPageChange={(page) => void loadMatchHistory(matchHistoryPlayer, page)}
+          onPageChange={(page) => void loadMatchHistory(matchHistoryPlayer, page, matchHistory?.season?.selected)}
+          onSeasonChange={(season) => void loadMatchHistory(matchHistoryPlayer, 1, season)}
         />
       );
     }

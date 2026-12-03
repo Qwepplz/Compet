@@ -7,6 +7,7 @@ import { isValidMr12FinalScore } from "../game/get5MatchResult.js";
 import { isGameProcessIdentity, type GameProcessIdentity } from "../game/linuxProcess.js";
 import { shutdownEvidenceSchema, type ShutdownEvidence } from "../game/shutdownEvidence.js";
 import { assertPlainPath } from "../shared/managedFiles.js";
+import { MATCH_HISTORY_SEASON_CUTOFF_MS, type MatchHistorySeason } from "../shared/matchHistorySeasons.js";
 import type { DatabaseSync } from "node:sqlite";
 import type { MatchPlan, MatchSeriesResult } from "../matchmaking/types.js";
 import { withDatabaseTransaction } from "../storage/competDatabase.js";
@@ -87,7 +88,13 @@ export class MatchRecordStore {
   constructor(
     private readonly recordsDir: string,
     private readonly database: DatabaseSync,
-  ) {}
+  ) {
+    database.function("match_completed_at_ms", (value) => {
+      if (typeof value !== "string") return null;
+      const timeMs = Date.parse(value);
+      return Number.isFinite(timeMs) ? timeMs : null;
+    });
+  }
 
   async saveMatchPlan(plan: MatchPlan): Promise<void> {
     this.assertSafeMatchId(plan.id);
@@ -178,18 +185,33 @@ export class MatchRecordStore {
 
   async listPlayerCompletedMatches(
     steam64: string,
-    pagination: { page: number; pageSize: number },
-  ): Promise<{ matches: CompletedMatchRecord[]; total: number }> {
+    pagination: { page: number; pageSize: number; season?: MatchHistorySeason },
+  ): Promise<{ matches: CompletedMatchRecord[]; total: number; hasAnyCompletedMatches?: boolean }> {
     const normalizedSteam64 = steam64.trim();
     if (pagination.page <= 0 || pagination.pageSize <= 0 || !normalizedSteam64) {
       return { matches: [], total: 0 };
     }
 
-    const totalRow = this.database.prepare(`
-      SELECT COUNT(*) AS total
-      FROM match_participants
-      WHERE steam64 = ?
-    `).get(normalizedSteam64);
+    const { season } = pagination;
+    const seasonCondition = season
+      ? `AND match_completed_at_ms(m.completed_at) ${season === "S1" ? "<" : ">="} ?`
+      : "";
+    const queryParams = season
+      ? [normalizedSteam64, MATCH_HISTORY_SEASON_CUTOFF_MS]
+      : [normalizedSteam64];
+    const totalRow = season
+      ? this.database.prepare(`
+        SELECT COUNT(*) AS total
+        FROM match_participants AS p
+        INNER JOIN matches AS m ON m.id = p.match_id
+        WHERE p.steam64 = ?
+        ${seasonCondition}
+      `).get(...queryParams)
+      : this.database.prepare(`
+        SELECT COUNT(*) AS total
+        FROM match_participants
+        WHERE steam64 = ?
+      `).get(normalizedSteam64);
     const total = Number(totalRow?.total ?? 0);
     const offset = (pagination.page - 1) * pagination.pageSize;
     const rows = this.database.prepare(`
@@ -200,14 +222,18 @@ export class MatchRecordStore {
         FROM match_participants AS p
         WHERE p.match_id = m.id AND p.steam64 = ?
       )
+      ${seasonCondition}
       ORDER BY m.completed_at DESC, m.id DESC
       LIMIT ? OFFSET ?
-    `).all(normalizedSteam64, pagination.pageSize, offset);
+    `).all(...queryParams, pagination.pageSize, offset);
 
-    return {
-      matches: rows.map((row) => this.completedMatchFromRow(row)),
-      total,
-    };
+    const matches = rows.map((row) => this.completedMatchFromRow(row));
+    if (!season) return { matches, total };
+
+    const hasAnyCompletedMatches = total > 0 || this.database.prepare(`
+      SELECT 1 FROM match_participants WHERE steam64 = ? LIMIT 1
+    `).get(normalizedSteam64) !== undefined;
+    return { matches, total, hasAnyCompletedMatches };
   }
 
   async readPlayerCompletedMatch(steam64: string, matchId: string): Promise<CompletedMatchRecord | null> {

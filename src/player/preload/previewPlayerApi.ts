@@ -4,6 +4,7 @@ import { DEFAULT_LANGUAGE, isSupportedLanguage } from "../../language/translate.
 import type { SupportedLanguage } from "../../language/types.js";
 import type { PlayerAuthenticatedSession, RestoreSessionResult, SavedPlayerLogin } from "../main/ipc.js";
 import type { RankmeDisplay } from "../../rankme/rankmeStandings.js";
+import { matchHistorySeasonAt, type MatchHistorySeasonQuery } from "../../shared/matchHistorySeasons.js";
 import type {
   PlayerFriendListDto,
   PlayerFriendRequestDto,
@@ -254,9 +255,10 @@ export function createPreviewPlayerApi() {
     },
     listFriends: async (): Promise<PlayerFriendListDto> => previewFriends,
     getRankmeStanding: async (): Promise<RankmeDisplay | null> => ({ score: 4017, level: 8, rank: 42 }),
-    listMatchHistory: async (_accountId?: string, page = 1): Promise<PlayerMatchHistoryDto> => ({
-      rankmeStanding: { score: 4017, level: 8, rank: 42 },
-      matches: [{
+    listMatchHistory: async (_accountId?: string, page = 1, season?: MatchHistorySeasonQuery): Promise<PlayerMatchHistoryDto> => {
+      const current = matchHistorySeasonAt(Date.now());
+      const selected = season === "current" ? current : season;
+      const matches: PlayerMatchHistoryDto["matches"] = [{
         matchId: "preview-match",
         completedAt: createdAt,
         mapName: "de_mirage",
@@ -265,11 +267,21 @@ export function createPreviewPlayerApi() {
         selfTeam: "teamA",
         selfWon: true,
         self: { kills: 21, deaths: 9, assists: 5, damage: 2400, headshots: 10, rating2: 1.46, rankmeScore: 4017, rankmeScoreDelta: 25 },
-      }],
-      page,
-      pageSize: 20,
-      total: 1,
-    }),
+      }];
+      const seasonMatches = selected
+        ? matches.filter((match) => matchHistorySeasonAt(Date.parse(match.completedAt)) === selected)
+        : matches;
+      const pageSize = 20;
+      const offset = (page - 1) * pageSize;
+      return {
+        rankmeStanding: { score: 4017, level: 8, rank: 42 },
+        matches: seasonMatches.slice(offset, offset + pageSize),
+        page,
+        pageSize,
+        total: seasonMatches.length,
+        ...(selected ? { season: { selected, current } } : {}),
+      };
+    },
     getMatchHistoryResult: async (_matchId?: string, _accountId?: string): Promise<PlayerMatchResultDto> => previewMatchResult,
     reenrichFriends: async (results: PlayerFriendSearchResultDto[]): Promise<PlayerFriendSearchResultDto[]> => results,
     sendFriendRequest: async (accountId: string): Promise<PlayerFriendRequestDto> => ({

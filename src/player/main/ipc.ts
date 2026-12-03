@@ -1,5 +1,6 @@
 import { app, clipboard, ipcMain, shell } from "electron";
 import { isSemver } from "../../shared/version.js";
+import type { MatchHistorySeasonQuery } from "../../shared/matchHistorySeasons.js";
 import type { ClientVersionBlock, PlayerFriendSearchResultDto, PlayerLoginIpcResult, PlayerMatchmakingStateDto, PlayerRealtimeEvent, PlayerPartyDto, PlayerLiveMatchStateDto } from "../shared/types.js";
 import { isClientVersionError, isSessionInvalidError, PlayerApiError, PlayerApiClient, type RestoredPlayerSession } from "./playerApiClient.js";
 import { RemoteProfileService } from "./remoteProfileService.js";
@@ -450,7 +451,9 @@ export function registerPlayerIpc(deps: IpcDeps): AuthRetryController {
   ipcMain.handle("friends:reenrich", (_event, results: PlayerFriendSearchResultDto[]) => withSavedAuth((client) => client.reenrichFriendSearchResults(results)));
   ipcMain.handle("friends:list", () => withSavedAuth((client) => client.listFriends()));
   ipcMain.handle("rankme:standing", () => withSavedAuth((client) => client.getRankmeStanding()));
-  ipcMain.handle("matches:history", (_event, accountId?: string, page?: number) => withSavedAuth((client) => client.listMatchHistory(accountId, page)));
+  ipcMain.handle("matches:history", (_event, accountId?: string, page?: number, season?: MatchHistorySeasonQuery) =>
+    withSavedAuth((client) => client.listMatchHistory(accountId, page, season)),
+  );
   ipcMain.handle("matches:result", (_event, matchId: string, accountId?: string) => withSavedAuth((client) => client.getMatchHistoryResult(matchId, accountId)));
   ipcMain.handle("friends:request", (_event, accountId: string) => withSavedAuth((client) => client.sendFriendRequest(accountId)));
   ipcMain.handle("friends:acceptRequest", (_event, requestId: string) => withSavedAuth((client) => client.acceptFriendRequest(requestId)));

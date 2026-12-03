@@ -1,6 +1,7 @@
 import { isSemver } from "../../shared/version.js";
 import type { AccountView } from "../../accounts/accountTypes.js";
 import { requestJson } from "../../shared/httpJsonClient.js";
+import type { MatchHistorySeasonQuery } from "../../shared/matchHistorySeasons.js";
 import type {
   PlayerFriendDto,
   PlayerFriendListDto,
@@ -134,9 +135,10 @@ export class PlayerApiClient {
       .then((response) => response.standing);
   }
 
-  listMatchHistory(accountId?: string, page = 1): Promise<PlayerMatchHistoryDto> {
+  listMatchHistory(accountId?: string, page = 1, season?: MatchHistorySeasonQuery): Promise<PlayerMatchHistoryDto> {
     const query = new URLSearchParams({ page: String(page) });
     if (accountId) query.set("accountId", accountId);
+    if (season !== undefined) query.set("season", season);
     return this.request<PlayerMatchHistoryDto>("GET", `/matches/history?${query.toString()}`);
   }
 

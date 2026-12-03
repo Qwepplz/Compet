@@ -11,6 +11,7 @@ import type { MatchRoomReadyState, QueueEntry } from "../../matchmaking/matchmak
 import type { MatchParticipant, MatchPlayerResult, MatchSeriesResult, MatchTeam } from "../../matchmaking/types.js";
 import type { MatchHistoryEntry } from "../../records/matchHistory.js";
 import type { RankmeDisplay } from "../../rankme/rankmeStandings.js";
+import type { MatchHistorySeason } from "../../shared/matchHistorySeasons.js";
 
 export type PlayerLoginIpcResult<T> =
   | { ok: true; value: T }
@@ -42,6 +43,7 @@ export interface PlayerMatchHistoryDto {
   page: number;
   pageSize: number;
   total: number;
+  season?: { selected: MatchHistorySeason; current: MatchHistorySeason };
 }
 
 export interface PlayerRealtimeStatusDto {

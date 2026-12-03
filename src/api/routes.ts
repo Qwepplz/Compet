@@ -14,6 +14,7 @@ import { rankmeDisplayFromLookup, type RankmeDisplay } from "../rankme/rankmeSta
 import type { RealtimeEventBus } from "../realtime/eventBus.js";
 import type { MatchRecordStore } from "../records/matchRecordStore.js";
 import { MATCH_HISTORY_PAGE_SIZE, matchHistoryMatchIdSchema, matchHistoryPageSchema, toMatchHistoryEntry } from "../records/matchHistory.js";
+import { MATCH_HISTORY_SEASONS, matchHistorySeasonAt } from "../shared/matchHistorySeasons.js";
 import { assertClientVersion } from "./clientVersionPolicy.js";
 import { authenticateRequest, requireAdmin, requirePlayer } from "./authMiddleware.js";
 import { badRequest, conflict, forbidden, HttpError, notFound, tooManyRequests, unauthorized } from "./httpErrors.js";
@@ -56,6 +57,10 @@ const friendRequestSchema = z.object({ accountId: z.string().min(1) });
 const matchRoomParamsSchema = z.object({ id: z.string().min(1) });
 const matchHistoryAccountQuerySchema = z.object({ accountId: z.string().min(1).optional() });
 const matchHistoryQuerySchema = matchHistoryAccountQuerySchema.extend({ page: matchHistoryPageSchema }).default({ page: 1 });
+const playerMatchHistoryQuerySchema = matchHistoryAccountQuerySchema.extend({
+  page: matchHistoryPageSchema,
+  season: z.enum([...MATCH_HISTORY_SEASONS, "current"]).optional(),
+});
 const realtimeEventsQuerySchema = z.object({
   afterSeq: z.coerce.number().int().min(0).default(0),
   timeoutMs: z.coerce.number().int().min(0).max(30_000).default(25_000),
@@ -437,14 +442,31 @@ export async function registerRoutes(app: FastifyInstance<any, any, any, any, an
     const auth = await authenticateRequest(request, deps);
     requirePlayer(request);
     const records = requireRecords(deps);
-    const { accountId, page } = matchHistoryQuerySchema.parse(request.query ?? {});
+    const { accountId, page, season } = playerMatchHistoryQuerySchema.parse(request.query ?? {});
+    const current = matchHistorySeasonAt(Date.now());
+    const selected = season === "current" ? current : season;
     const historyAccount = await resolveMatchHistoryAccount(deps, auth.account, accountId);
-    const completedRecords = await records.listPlayerCompletedMatches(historyAccount.steam64, { page, pageSize: MATCH_HISTORY_PAGE_SIZE });
+    const completedRecords = await records.listPlayerCompletedMatches(historyAccount.steam64, {
+      page,
+      pageSize: MATCH_HISTORY_PAGE_SIZE,
+      ...(selected ? { season: selected } : {}),
+    });
     const matches = completedRecords.matches
       .map((record) => toMatchHistoryEntry(record, historyAccount))
       .filter((record): record is NonNullable<typeof record> => Boolean(record));
-    const rankmeStanding = await rankmeStandingFor(deps, historyAccount, completedRecords.total > 0);
-    return { rankmeStanding, matches, page, pageSize: MATCH_HISTORY_PAGE_SIZE, total: completedRecords.total };
+    const rankmeStanding = await rankmeStandingFor(
+      deps,
+      historyAccount,
+      completedRecords.hasAnyCompletedMatches ?? (completedRecords.total > 0),
+    );
+    return {
+      rankmeStanding,
+      matches,
+      page,
+      pageSize: MATCH_HISTORY_PAGE_SIZE,
+      total: completedRecords.total,
+      ...(selected ? { season: { selected, current } } : {}),
+    };
   });
 
   app.get("/matches/:id/result", async (request) => {

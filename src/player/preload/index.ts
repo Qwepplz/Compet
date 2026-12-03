@@ -5,6 +5,7 @@ import type { AccountView } from "../../accounts/accountTypes.js";
 import { createPreviewPlayerApi } from "./previewPlayerApi.js";
 import type { SupportedLanguage } from "../../language/types.js";
 import type { RankmeDisplay } from "../../rankme/rankmeStandings.js";
+import type { MatchHistorySeasonQuery } from "../../shared/matchHistorySeasons.js";
 import type {
   ClientVersionBlock,
   PlayerLoginIpcResult,
@@ -63,7 +64,8 @@ export const playerApi = {
   reenrichFriends: (results: PlayerFriendSearchResultDto[]): Promise<PlayerFriendSearchResultDto[]> => invoke("friends:reenrich", results),
   listFriends: (): Promise<PlayerFriendListDto> => invoke("friends:list"),
   getRankmeStanding: (): Promise<RankmeDisplay | null> => invoke("rankme:standing"),
-  listMatchHistory: (accountId?: string, page?: number): Promise<PlayerMatchHistoryDto> => invoke("matches:history", accountId, page),
+  listMatchHistory: (accountId?: string, page?: number, season?: MatchHistorySeasonQuery): Promise<PlayerMatchHistoryDto> =>
+    invoke("matches:history", accountId, page, season),
   getMatchHistoryResult: (matchId: string, accountId?: string): Promise<PlayerMatchResultDto> => invoke("matches:result", matchId, accountId),
   sendFriendRequest: (accountId: string): Promise<PlayerFriendRequestDto> => invoke("friends:request", accountId),
   acceptFriendRequest: (requestId: string): Promise<PlayerFriendListDto> => invoke("friends:acceptRequest", requestId),
