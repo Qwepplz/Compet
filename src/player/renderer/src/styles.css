@@ -976,6 +976,62 @@ button.faceit-party-slot:not(:disabled):hover {
   font-weight: 700;
 }
 
+.match-history-season-control {
+  position: relative;
+}
+
+.match-history-season-trigger.ant-btn {
+  min-width: 66px;
+  gap: 8px;
+  padding-inline: 10px;
+}
+
+.match-history-season-trigger.ant-btn:not(:disabled) {
+  border-color: #383838;
+  background: #1b1b1b;
+  color: #f0f0f0;
+}
+
+.match-history-season-trigger.ant-btn:not(:disabled):hover {
+  border-color: #505050;
+  background: #282828;
+  color: #fff;
+}
+
+.match-history-season-arrow {
+  font-size: 10px;
+  opacity: 0.72;
+}
+
+.match-history-season-dropdown .ant-dropdown-menu {
+  min-width: 80px;
+  padding: 4px;
+  border: 1px solid #383838;
+  background: #1b1b1b;
+}
+
+.match-history-season-dropdown .ant-dropdown-menu .ant-dropdown-menu-item {
+  color: #f0f0f0;
+}
+
+.match-history-season-dropdown .ant-dropdown-menu .ant-dropdown-menu-item:hover,
+.match-history-season-dropdown .ant-dropdown-menu .ant-dropdown-menu-item-selected {
+  background: #333;
+  color: #fff;
+}
+
+.match-history-season-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.match-history-season-check {
+  flex: none;
+  width: 14px;
+  font-size: 12px;
+}
+
 .match-history-table-wrap {
   position: relative;
   min-width: 0;

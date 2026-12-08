@@ -1,5 +1,5 @@
-import { ArrowLeftOutlined } from "@ant-design/icons";
-import { Button, Pagination, Segmented, Spin } from "antd";
+import { ArrowLeftOutlined, CheckOutlined, DownOutlined } from "@ant-design/icons";
+import { Button, Dropdown, Pagination, Spin } from "antd";
 import { useLayoutEffect, useRef, type CSSProperties, type RefObject } from "react";
 import type { PlayerMatchHistoryDto, PlayerMatchHistoryEntryDto } from "../../../shared/types.js";
 import { useLanguage } from "../../../../language/react.js";
@@ -179,6 +179,7 @@ export function MatchHistoryPage({ history, loading, scrollTopRef, onBackHome, o
   const matches = loading ? [] : (history?.matches ?? []);
   const season = history?.season;
   const tableWrapRef = useRef<HTMLDivElement | null>(null);
+  const seasonMenuOpenRef = useRef(false);
 
   useLayoutEffect(() => {
     const wrap = tableWrapRef.current;
@@ -200,6 +201,7 @@ export function MatchHistoryPage({ history, loading, scrollTopRef, onBackHome, o
   }
 
   function changeSeason(nextSeason: MatchHistorySeason) {
+    if (!seasonMenuOpenRef.current || loading || nextSeason === season?.selected) return;
     scrollToTop();
     onSeasonChange(nextSeason);
   }
@@ -211,16 +213,43 @@ export function MatchHistoryPage({ history, loading, scrollTopRef, onBackHome, o
         <header className="match-history-header">
           <h1>{t("player.history.title")}</h1>
           {season ? (
-            <Segmented<MatchHistorySeason>
-              options={MATCH_HISTORY_SEASONS.map((value) => ({
-                label: value,
-                value,
-                disabled: value === "S2" && season.current === "S1",
-              }))}
-              value={season.selected}
-              disabled={loading}
-              onChange={changeSeason}
-            />
+            <div className="match-history-season-control">
+              <Dropdown
+                trigger={["click"]}
+                placement="bottomRight"
+                getPopupContainer={(trigger) => trigger.parentElement!}
+                classNames={{ root: "match-history-season-dropdown" }}
+                disabled={loading}
+                onOpenChange={(open) => {
+                  seasonMenuOpenRef.current = open;
+                }}
+                menu={{
+                  items: MATCH_HISTORY_SEASONS.map((value) => ({
+                    key: value,
+                    label: (
+                      <span className="match-history-season-option">
+                        <span className="match-history-season-check">
+                          {value === season.selected ? <CheckOutlined /> : null}
+                        </span>
+                        {value}
+                      </span>
+                    ),
+                    onClick: () => changeSeason(value),
+                  })),
+                  selectable: true,
+                  selectedKeys: [season.selected],
+                }}
+              >
+                <Button
+                  className="match-history-season-trigger"
+                  icon={<DownOutlined className="match-history-season-arrow" />}
+                  iconPlacement="end"
+                  disabled={loading}
+                >
+                  {season.selected}
+                </Button>
+              </Dropdown>
+            </div>
           ) : null}
         </header>
         <div className="match-history-table-wrap" ref={tableWrapRef}>
