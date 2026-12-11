@@ -25,7 +25,7 @@ export interface AssignTeamsResult {
   selectedBots: BotCandidate[];
 }
 
-export const DEV_PRO_TEAMMATES = ["ZywOo", "donk", "m0NESY", "ropz"] as const;
+export const DEV_PRO_TEAMMATES = ["flameZ", "ZywOo", "KSCERATO", "donk", "frozen"] as const;
 
 export interface AssignDevTeamsInput {
   humans: MatchParticipant[];
@@ -114,13 +114,23 @@ export function assignTeams(input: AssignTeamsInput): AssignTeamsResult {
 
   const proBotNames = buildProBotNames(input.botRosters);
   const selectedBots = selectBotCandidates(input.botCandidates, botCount, proBotNames, random);
-  if (input.forcedBalance) constrainForcedBotSelection(selectedBots, input.botCandidates, shuffledHumans.length, proBotNames, random);
   const humanIds = new Set(shuffledHumans.map((human) => human.id));
-  const usedBotIds = new Set<string>();
-  const botParticipants = selectedBots.map((candidate) => toBotParticipant(candidate, humanIds, usedBotIds, proBotNames));
-  const participants = input.forcedBalance
-    ? distributeForcedParticipants(shuffledHumans, botParticipants, random)
-    : distributeParticipants(shuffledHumans, botParticipants, random);
+  const buildBotParticipants = () => {
+    const usedBotIds = new Set<string>();
+    return selectedBots.map((candidate) => toBotParticipant(candidate, humanIds, usedBotIds, proBotNames));
+  };
+
+  const forcedBalance = input.forcedBalance ?? false;
+  let participants = forcedBalance ? undefined : distributeParticipants(shuffledHumans, buildBotParticipants(), random);
+  if (!participants || !hasAllowedBotMix(participants.slice(0, 5)) || !hasAllowedBotMix(participants.slice(5))) {
+    const proBots = input.botCandidates.filter((candidate) => isProBotCandidate(candidate, proBotNames)).length;
+    const initialProCount = selectedBots.filter((candidate) => isProBotCandidate(candidate, proBotNames)).length;
+    const supply = { proBots, regularBots: input.botCandidates.length - proBots };
+    const [teamA, teamB] = pickTeamCompositions(shuffledHumans.length, supply, initialProCount, forcedBalance, random);
+    adjustSelectedBots(selectedBots, input.botCandidates, teamA.proBots + teamB.proBots, proBotNames, random);
+    participants = distributeByComposition(shuffledHumans, buildBotParticipants(), teamA, random);
+  }
+
   const [teamARoster, teamBRoster] = pickTeamRosters(input.botRosters, random);
 
   return {
@@ -214,55 +224,104 @@ function ensureMinimumRegularBotCandidates(
   }
 }
 
-function constrainForcedBotSelection(
+interface TeamComposition {
+  humans: number;
+  proBots: number;
+  regularBots: number;
+}
+
+function isAllowedProBotCount(botSlots: number, proCount: number): boolean {
+  const minProCount = botSlots >= 2 ? 1 : 0;
+  return proCount >= minProCount && proCount <= Math.max(0, botSlots - 1);
+}
+
+function hasAllowedBotMix(participants: readonly MatchParticipant[]): boolean {
+  const bots = participants.filter((participant) => participant.kind === "bot");
+  return isAllowedProBotCount(bots.length, bots.filter((bot) => bot.botCategory === "pro").length);
+}
+
+function pickTeamCompositions(
+  humanCount: number,
+  supply: { proBots: number; regularBots: number },
+  initialProCount: number,
+  forcedBalance: boolean,
+  random: () => number,
+): [TeamComposition, TeamComposition] {
+  const requireRegularOnBothTeams = forcedBalance || (10 - humanCount >= 2 && supply.regularBots >= 2);
+  const legal: [TeamComposition, TeamComposition][] = [];
+  for (let humansA = Math.max(0, humanCount - 5); humansA <= Math.min(5, humanCount); humansA += 1) {
+    const humansB = humanCount - humansA;
+    const botSlotsA = 5 - humansA;
+    const botSlotsB = 5 - humansB;
+    for (let proBotsA = 0; proBotsA <= botSlotsA; proBotsA += 1) {
+      if (!isAllowedProBotCount(botSlotsA, proBotsA)) continue;
+      const regularBotsA = botSlotsA - proBotsA;
+      for (let proBotsB = 0; proBotsB <= botSlotsB; proBotsB += 1) {
+        if (!isAllowedProBotCount(botSlotsB, proBotsB)) continue;
+        const regularBotsB = botSlotsB - proBotsB;
+        if (proBotsA + proBotsB > supply.proBots || regularBotsA + regularBotsB > supply.regularBots) continue;
+        if (requireRegularOnBothTeams && (regularBotsA === 0 || regularBotsB === 0)) continue;
+        if (forcedBalance && regularBotsA !== regularBotsB) continue;
+        legal.push([
+          { humans: humansA, proBots: proBotsA, regularBots: regularBotsA },
+          { humans: humansB, proBots: proBotsB, regularBots: regularBotsB },
+        ]);
+      }
+    }
+  }
+
+  if (legal.length === 0) {
+    throw new Error(forcedBalance
+      ? "Cannot assign balanced fixed 5v5 teams"
+      : "Cannot assign fixed 5v5 teams with required bot types");
+  }
+  const distance = ([teamA, teamB]: [TeamComposition, TeamComposition]) =>
+    Math.abs(teamA.proBots + teamB.proBots - initialProCount);
+  const minDistance = Math.min(...legal.map(distance));
+  const closest = legal.filter((teams) => distance(teams) === minDistance);
+  return closest.length === 1 ? closest[0]! : closest[randomIndex(closest.length, random)]!;
+}
+
+function adjustSelectedBots(
   selected: BotCandidate[],
   candidates: readonly BotCandidate[],
-  humanCount: number,
+  targetProCount: number,
   proBotNames: ReadonlySet<string>,
   random: () => number,
 ): void {
-  const botCount = selected.length;
-  const availablePro = candidates.filter((candidate) => isProBotCandidate(candidate, proBotNames)).length;
-  const availableRegular = candidates.length - availablePro;
-  const initialPro = selected.filter((candidate) => isProBotCandidate(candidate, proBotNames)).length;
-  const legal: number[] = [];
-  for (let proCount = 0; proCount <= botCount; proCount += 1) {
-    const regularCount = botCount - proCount;
-    if (proCount <= availablePro && regularCount <= availableRegular
-      && regularCount >= 2 && (humanCount + proCount) % 2 === 0) legal.push(proCount);
-  }
-  if (legal.length === 0) throw new Error("Cannot assign balanced fixed 5v5 teams");
-  const distance = Math.min(...legal.map((count) => Math.abs(count - initialPro)));
-  const target = shuffle(legal.filter((count) => Math.abs(count - initialPro) === distance), random)[0]!;
-  let remaining = Math.abs(target - initialPro);
+  const initialProCount = selected.filter((candidate) => isProBotCandidate(candidate, proBotNames)).length;
+  let remaining = Math.abs(targetProCount - initialProCount);
   if (remaining === 0) return;
-  const removePro = target < initialPro;
+
+  const removePro = targetProCount < initialProCount;
   const replacements = shuffle(candidates.filter((candidate) =>
     !selected.includes(candidate) && isProBotCandidate(candidate, proBotNames) !== removePro), random);
   for (let index = 0; index < selected.length && remaining > 0; index += 1) {
     if (isProBotCandidate(selected[index]!, proBotNames) !== removePro) continue;
-    const replacement = replacements.shift();
-    if (!replacement) throw new Error("Cannot fill balanced bot selection");
-    selected[index] = replacement;
+    selected[index] = replacements.shift()!;
     remaining -= 1;
   }
 }
 
-function distributeForcedParticipants(
+function distributeByComposition(
   humans: readonly MatchParticipant[],
   bots: readonly MatchParticipant[],
+  teamAComposition: TeamComposition,
   random: () => number,
 ): MatchParticipant[] {
-  const checked = shuffle([...humans, ...bots.filter((bot) => !isRegularBot(bot))], random);
-  const regular = shuffle(bots.filter(isRegularBot), random);
-  if (checked.length % 2 !== 0 || regular.length < 2 || checked.length + regular.length !== 10) {
-    throw new Error("Invalid balanced match participants");
-  }
-  const halfChecks = checked.length / 2;
-  const halfRegular = regular.length / 2;
-  const teamA = shuffle([...checked.slice(0, halfChecks), ...regular.slice(0, halfRegular)], random);
-  const teamB = shuffle([...checked.slice(halfChecks), ...regular.slice(halfRegular)], random);
-  if (teamA.length !== 5 || teamB.length !== 5) throw new Error("Invalid balanced team size");
+  const proBots = shuffle(bots.filter((bot) => bot.botCategory === "pro"), random);
+  const regularBots = shuffle(bots.filter(isRegularBot), random);
+  const { humans: humanCount, proBots: proCount, regularBots: regularCount } = teamAComposition;
+  const teamA = shuffle([
+    ...humans.slice(0, humanCount),
+    ...proBots.slice(0, proCount),
+    ...regularBots.slice(0, regularCount),
+  ], random);
+  const teamB = shuffle([
+    ...humans.slice(humanCount),
+    ...proBots.slice(proCount),
+    ...regularBots.slice(regularCount),
+  ], random);
   return [...teamA, ...teamB];
 }
 

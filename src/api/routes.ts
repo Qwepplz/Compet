@@ -172,6 +172,8 @@ function mapMatchmakingServiceError(error: unknown): never {
       error.message.includes("not a friend") ||
       error.message.includes("offline") ||
       error.message.includes("Not enough bot candidates") ||
+      error.message === "Cannot assign fixed 5v5 teams with required bot types" ||
+      error.message === "Cannot assign balanced fixed 5v5 teams" ||
       error.message.includes("dev mode")
     ) {
       throw badRequest("bad_request", error.message);
