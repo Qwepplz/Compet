@@ -21,7 +21,17 @@ export interface PlayerMatchPolicyOutcome {
 }
 
 export type PolicyOutcomeResult = "applied" | "duplicate" | "ignored";
-export type PlayerMatchPolicyPort = Pick<PlayerMatchPolicyStore, "get" | "hasReceipt" | "setMarked" | "applyOutcome">;
+export type PlayerMatchPolicyPort = Pick<PlayerMatchPolicyStore, "get" | "hasReceipt" | "hasMatchingReceipt" | "setMarked" | "applyOutcome">;
+
+export function requiresPolicyReceipt(
+  outcome: PlayerMatchPolicyOutcome["outcome"],
+  dev: boolean,
+  hasPolicy: boolean,
+  cause?: MatchFailureCause,
+): boolean {
+  return !dev && hasPolicy && (outcome === "completed"
+    || (cause !== undefined && cause !== "other" && MATCH_FAILURE_CAUSES.includes(cause)));
+}
 
 export class PlayerMatchPolicyStore {
   constructor(private readonly database: DatabaseSync) {}
@@ -55,28 +65,31 @@ export class PlayerMatchPolicyStore {
     });
   }
 
+  private readReceipt(matchId: string) {
+    return this.database.prepare(
+      "SELECT outcome, payload_json FROM player_match_policy_receipts WHERE match_id = ?",
+    ).get(matchId);
+  }
+
+  hasMatchingReceipt(input: PlayerMatchPolicyOutcome): boolean {
+    if (input.dev || !input.context) return false;
+    const { payload, payloadJson } = receiptPayload(input);
+    const receipt = this.readReceipt(input.matchId);
+    return !!receipt && receiptMatches(receipt, payload, payloadJson);
+  }
+
   applyOutcome(input: PlayerMatchPolicyOutcome, now: string): PolicyOutcomeResult {
     if (input.dev || !input.context) return "ignored";
-    const payload = normalizeOutcome(input);
-    const failureCause = payload.outcome === "failed" ? input.failureCause ?? "other" : undefined;
-    if (failureCause !== undefined && !MATCH_FAILURE_CAUSES.includes(failureCause)) {
-      throw new Error("Invalid player match policy failure cause");
-    }
-    const payloadJson = JSON.stringify(failureCause === undefined ? payload : { ...payload, policyVersion: 2, failureCause });
+    const { payload, payloadJson, failureCause } = receiptPayload(input);
     return withDatabaseTransaction(this.database, () => {
-      const receipt = this.database.prepare(
-        "SELECT outcome, payload_json FROM player_match_policy_receipts WHERE match_id = ?",
-      ).get(input.matchId);
+      const receipt = this.readReceipt(input.matchId);
       if (receipt) {
-        if (receipt.outcome !== payload.outcome ||
-            (receipt.payload_json !== payloadJson && !matchesStoredOutcome(receipt.payload_json, payload))) {
-          throw new Error("Conflicting player match policy receipt");
-        }
+        if (!receiptMatches(receipt, payload, payloadJson)) throw new Error("Conflicting player match policy receipt");
         return "duplicate";
       }
+      if (!requiresPolicyReceipt(payload.outcome, input.dev, true, failureCause)) return "ignored";
       const manual = new Set(payload.manualReadyAccountIds);
-      const affectedAccounts = failureCause === "other" ? [] : payload.humanAccountIds;
-      for (const accountId of affectedAccounts) {
+      for (const accountId of payload.humanAccountIds) {
         const account = this.database.prepare("SELECT role FROM accounts WHERE id = ?").get(accountId);
         if (account?.role !== "player") continue;
         const state = this.get(accountId);
@@ -105,6 +118,25 @@ export class PlayerMatchPolicyStore {
         marked = excluded.marked, marked_at = excluded.marked_at, updated_at = excluded.updated_at
     `).run(state.accountId, state.abnormalStreak, state.marked ? 1 : 0, state.markedAt, state.updatedAt);
   }
+}
+
+function receiptPayload(input: PlayerMatchPolicyOutcome) {
+  const payload = normalizeOutcome(input);
+  const failureCause = payload.outcome === "failed" ? input.failureCause ?? "other" : undefined;
+  if (failureCause !== undefined && !MATCH_FAILURE_CAUSES.includes(failureCause)) {
+    throw new Error("Invalid player match policy failure cause");
+  }
+  const payloadJson = JSON.stringify(failureCause === undefined ? payload : { ...payload, policyVersion: 2, failureCause });
+  return { payload, payloadJson, failureCause };
+}
+
+function receiptMatches(
+  receipt: { outcome?: unknown; payload_json?: unknown },
+  payload: ReturnType<typeof normalizeOutcome>,
+  payloadJson: string,
+): boolean {
+  return receipt.outcome === payload.outcome && (receipt.payload_json === payloadJson
+    || matchesStoredOutcome(receipt.payload_json, payload));
 }
 
 function normalizeOutcome(input: PlayerMatchPolicyOutcome) {

@@ -15,7 +15,10 @@ import { rankmeDisplayFromLookup, type RankmeDisplay } from "../rankme/rankmeSta
 import type { GamePresenceChange, PresenceService } from "../presence/presenceService.js";
 import { type RealtimeEvent } from "../realtime/realtimeTypes.js";
 import type { CompletedMatchRecord, MatchRecordStore } from "../records/matchRecordStore.js";
-import type { PlayerMatchPolicyPort } from "./playerMatchPolicyStore.js";
+import { requiresPolicyReceipt, type PlayerMatchPolicyOutcome, type PlayerMatchPolicyPort } from "./playerMatchPolicyStore.js";
+import type { RetentionCounts, RetentionIssue, RetentionKey } from "../storage/matchRetention.js";
+import { MatchRetentionScheduler, MatchRetentionSnapshotError, type MatchRetentionSchedulerOptions,
+  type ObserveRetentionBlock } from "./matchRetention.js";
 import type { PlayerMarkView } from "../shared/playerMarkTypes.js";
 import { assignDevTeams, assignTeams } from "./teamAssignment.js";
 import type { PartyInvitationDto } from "./partyInvitationTypes.js";
@@ -43,6 +46,18 @@ const READY_TIMEOUT_MS = 45_000;
 const FLOW_START_LEAD_MS = 1_000;
 
 const TERMINAL_ROOM_MEMORY_TTL_MS = 60 * 60 * 1000;
+
+function matchCompletedBeforeBackup(completedAt: string | undefined, backupTime: number): boolean {
+  return Date.parse(completedAt ?? "") < backupTime;
+}
+
+function committedMatchNeedsRollback(committed: Pick<CompletedMatchRecord, "plan" | "completionEventPublished">): boolean {
+  return committed.plan.dev === true && !committed.completionEventPublished;
+}
+
+function isRetentionSqliteError(error: unknown): boolean {
+  return error instanceof Error && "code" in error && error.code === "ERR_SQLITE_ERROR";
+}
 
 function getPendingPreparation(party: PartyRecord | undefined): { deadlineAt: string; cancelled?: boolean } | undefined {
   if (!party) return undefined;
@@ -247,8 +262,27 @@ export interface MatchDatabaseBackup {
   discard(matchId: string): Promise<void>;
 }
 
+export interface MatchRetentionPort {
+  pendingDemoKeys(): Promise<readonly string[]>;
+  deleteBatch(
+    keys: readonly RetentionKey[],
+    protectedIds: ReadonlySet<string>,
+    reportIssue?: (key: RetentionKey, reason: RetentionIssue) => void,
+  ): RetentionCounts;
+  schedule?: Omit<MatchRetentionSchedulerOptions, "ready" | "prune" | "sweep">;
+}
+
+interface RetentionSnapshot {
+  rooms: Map<string, MatchRoomRecord>;
+  locked: Set<string>;
+  outbox: Set<string>;
+  cleanup: Set<string>;
+  demos: Set<string>;
+}
+
 export interface MatchmakingServiceDeps {
   hasPendingDemoJobs?: () => Promise<boolean>;
+  retention?: MatchRetentionPort;
   isServerUpdateBlocked?: () => Promise<boolean>;
   playerPolicies: PlayerMatchPolicyPort;
   store: MatchmakingStore;
@@ -258,7 +292,7 @@ export interface MatchmakingServiceDeps {
   executor?: MatchExecutorPort;
   databaseBackup?: MatchDatabaseBackup;
   records?: Pick<MatchRecordStore, "appendEvent" | "completeMatch" | "cleanupCompletedMatchFiles" | "deleteMatch" | "discardInterruptedMatchResults" | "listPlayerCompletedMatches" | "listRecentMatchMaps" | "readCompletedMatch" | "readMatchPlan" | "saveMatchPlan" | "saveStatus"> & Partial<Pick<MatchRecordStore, "readServerExitReport" | "readServerExitObservation" | "serverExitObservationRevision" | "saveServerExitReport" | "readShutdownEvidence" | "saveShutdownEvidence" |
-    "hasGameServerAttemptStarted">>;
+    "hasGameServerAttemptStarted" | "listGameServerAttemptIds">>;
   rankme?: RankmeScoreReader;
   events?: { publish(event: RealtimeEvent): void };
   presence?: Pick<PresenceService, "get" | "replaceInGameAccounts">;
@@ -383,11 +417,17 @@ export class MatchmakingService {
   private readonly serverExitFailures = new Map<string, ServerExitFailure>();
   private readonly pendingTerminalRollbackCheckpoints = new Set<string>();
   private readonly pendingShutdownEvidence = new Map<string, AttemptExitCheckpoint<ShutdownEvidence>>();
-  private readonly serverExitTasks = new Map<string, Promise<PublicMatchRoomRecord | undefined>>();
+  private readonly serverExitTasks = new Map<string, {
+    matchId: string; work: Promise<PublicMatchRoomRecord | undefined>;
+  }>();
   private mutationQueue: Promise<unknown> = Promise.resolve();
   private activeRetryRollback?: symbol;
   private readonly retryRollbackReaders = new Set<(window: symbol) => void>();
   private readonly matchTasks = new Map<string, MatchTask>();
+  private readonly committedMatchRecoveries = new Map<string, Promise<void>>();
+  private retentionRoomsNeedSync = true;
+  private retentionStartupRecovered = false;
+  private readonly retentionScheduler?: MatchRetentionScheduler;
   private shutdownPromise?: Promise<ServiceShutdownSummary>;
   private shutdownRequested = false;
   private maintenanceRequested = false;
@@ -456,6 +496,14 @@ export class MatchmakingService {
     this.setTimeoutFn = deps.setTimeout ?? setTimeout;
     this.clearTimeoutFn = deps.clearTimeout ?? clearTimeout;
     this.unrefReadyTimeouts = deps.unrefReadyTimeouts ?? true;
+    if (deps.retention?.schedule) {
+      this.retentionScheduler = new MatchRetentionScheduler({
+        ...deps.retention.schedule,
+        ready: () => this.retentionStartupRecovered && !this.retentionPaused(),
+        prune: (id, observe) => this.pruneSettledRooms(id, observe),
+        sweep: (keys, observe) => this.sweepRetentionBatch(keys, observe),
+      });
+    }
   }
 
   private readonly cleanupTasks = new Set<Promise<void>>();
@@ -518,6 +566,7 @@ export class MatchmakingService {
 
   async stopBackgroundTasks(): Promise<void> {
     this.backgroundTasksStopping = true;
+    await this.retentionScheduler?.close();
     this.clearPendingTimeouts();
     for (const task of this.matchTasks.values()) { task.cancelled = true; task.controller.abort(); }
     await Promise.allSettled([...this.matchTasks.values()].flatMap((task) => [task.backup, ...(task.draft ? [task.draft] : []), ...(task.prepare ? [task.prepare] : [])]));
@@ -602,7 +651,7 @@ export class MatchmakingService {
     // A timed-out probe can precede the launcher's exit notice. Drain the
     // registered handoffs before snapshotting the observations and settlement tasks.
     await this.deps.executor?.waitForServerExitHandoffs?.();
-    await Promise.allSettled(this.serverExitTasks.values());
+    await Promise.allSettled([...this.serverExitTasks.values()].map(task => task.work));
     await this.deps.executor?.flushPendingServerExitObservations?.();
     await this.flushPendingShutdownEvidence();
     const blockedDemos = new Set<string>();
@@ -828,7 +877,7 @@ export class MatchmakingService {
         if (!isTerminalMatchPhase(room.phase)
           || (room.phase === "failed" && (parties.some((party) => party.lockedMatchId === room.id)
             || await this.databaseBackupExists(room.id)
-            || (room.dev !== true && room.matchPolicy && !this.deps.playerPolicies.hasReceipt(room.id))))) candidates.add(room.id);
+            || (this.requiresRoomPolicyReceipt(room) && !this.deps.playerPolicies.hasReceipt(room.id))))) candidates.add(room.id);
       }
       const roomIds = new Set(rooms.map((room) => room.id));
       if (!onlyMatchIds) {
@@ -972,15 +1021,18 @@ export class MatchmakingService {
               process.stderr.write(`Interrupted recovery requires preload evidence for orphan ${matchId}\\n`);
               continue;
             }
-            if (await this.deps.records?.readCompletedMatch?.(matchId)) continue;
-            if (hasBackup && !await this.discardMatchDatabaseBackup(matchId)) continue;
-            await this.deleteFailedMatchArtifacts(matchId);
-            const protectedIds = new Set([
-              ...await this.deps.store.listPendingBackupCleanupMatchIds(),
-              ...parties.flatMap((party) => party.lockedMatchId ? [party.lockedMatchId] : []),
-            ]);
-            protectedIds.delete(matchId);
-            unlockedPartyIds.push(...await this.unlockOrphanedPendingParties(this.now(), protectedIds));
+            if (await this.deps.records?.readCompletedMatch?.(matchId)) {
+              if (hasBackup || parties.some(party => party.lockedMatchId === matchId)) continue;
+            } else {
+              if (hasBackup && !await this.discardMatchDatabaseBackup(matchId)) continue;
+              await this.deleteFailedMatchArtifacts(matchId);
+              const protectedIds = new Set([
+                ...await this.deps.store.listPendingBackupCleanupMatchIds(),
+                ...parties.flatMap((party) => party.lockedMatchId ? [party.lockedMatchId] : []),
+              ]);
+              protectedIds.delete(matchId);
+              unlockedPartyIds.push(...await this.unlockOrphanedPendingParties(this.now(), protectedIds));
+            }
           }
           const indexed = await this.deps.store.listPendingBackupCleanupMatchIds();
           await this.deps.store.savePendingBackupCleanupMatchIds(indexed.filter((id) => id !== matchId));
@@ -1011,6 +1063,7 @@ export class MatchmakingService {
     }
     if (recoveryError && !onlyMatchIds) throw recoveryError;
     await this.deliverPendingFailedMatchEvents();
+    for (const id of scope) if (!summary.pendingCleanupMatchIds.includes(id)) this.retentionScheduler?.request(id);
     return summary;
   }
 
@@ -1530,23 +1583,41 @@ export class MatchmakingService {
     committed: Pick<CompletedMatchRecord, "plan" | "result">,
   ): void {
     if (committed.plan.dev === true || !committed.plan.matchPolicy) return;
-    this.deps.playerPolicies.applyOutcome({
+    this.deps.playerPolicies.applyOutcome(this.completedPolicyOutcome(matchId, committed), this.now());
+  }
+
+  private completedPolicyOutcome(
+    matchId: string, committed: Pick<CompletedMatchRecord, "plan" | "result">,
+  ): PlayerMatchPolicyOutcome {
+    return {
       matchId, outcome: "completed", occurredAt: committed.result.completedAt, dev: committed.plan.dev === true,
       humanAccountIds: [...committed.plan.teamA.participants, ...committed.plan.teamB.participants]
         .filter((participant) => participant.kind === "human").map((participant) => participant.accountId ?? participant.id),
       context: committed.plan.matchPolicy,
-    }, this.now());
+    };
+  }
+
+  private requiresRoomPolicyReceipt(room: MatchRoomRecord): boolean {
+    return (room.phase === "failed" || room.phase === "completed")
+      && requiresPolicyReceipt(room.phase, room.dev === true, !!room.matchPolicy, room.failureCause);
   }
 
   private applyFailedPlayerPolicy(room: MatchRoomRecord): void {
     if (room.dev === true || !room.matchPolicy) return;
-    if (!room.terminalStateAt) throw new Error("Missing failed player policy terminal time");
-    this.deps.playerPolicies.applyOutcome({
-      matchId: room.id, outcome: "failed", occurredAt: room.terminalStateAt, dev: false,
+    if (!room.terminalStateAt) {
+      if (!this.requiresRoomPolicyReceipt(room) && !this.deps.playerPolicies.hasReceipt(room.id)) return;
+      throw new Error("Missing failed player policy terminal time");
+    }
+    this.deps.playerPolicies.applyOutcome(this.failedPolicyOutcome(room), this.now());
+  }
+
+  private failedPolicyOutcome(room: MatchRoomRecord): PlayerMatchPolicyOutcome {
+    return {
+      matchId: room.id, outcome: "failed", occurredAt: room.terminalStateAt ?? "", dev: room.dev === true,
       failureCause: room.failureCause ?? "other",
       humanAccountIds: this.humanParticipantsForRoom(room).map((participant) => participant.accountId ?? participant.id),
       context: room.matchPolicy,
-    }, this.now());
+    };
   }
 
   private async applyTerminalPlayerPolicyForRoom(room: MatchRoomRecord): Promise<void> {
@@ -1554,8 +1625,10 @@ export class MatchmakingService {
     const committed = this.interruptedMatchIds.has(room.id) ? undefined
       : await this.deps.records?.readCompletedMatch?.(room.id);
     if (committed) this.applyCompletedPlayerPolicy(room.id, committed);
-    else if (room.phase === "failed") this.applyFailedPlayerPolicy(room);
-    else if (room.phase === "completed" && room.dev !== true && room.matchPolicy
+    else if (room.phase === "failed" && (this.requiresRoomPolicyReceipt(room)
+      || (room.dev !== true && room.matchPolicy && this.deps.playerPolicies.hasReceipt(room.id)))) {
+      this.applyFailedPlayerPolicy(room);
+    } else if (room.phase === "completed" && this.requiresRoomPolicyReceipt(room)
       && !this.deps.playerPolicies.hasReceipt(room.id)) throw new Error("Completed player policy authority unavailable");
   }
 
@@ -1661,7 +1734,7 @@ export class MatchmakingService {
       if (party.ownerAccountId !== ownerAccountId) throw new Error("party owner required");
       if (expectedMatchId && party.lockedMatchId !== expectedMatchId) throw new Error("match preparation is not active");
       const pendingCleanupMatchIds = new Set(await this.deps.store.listPendingBackupCleanupMatchIds());
-      const existingRooms = this.pruneTerminalRooms(await this.deps.store.listRooms(), parties, pendingCleanupMatchIds);
+      const existingRooms = await this.deps.store.listRooms();
       const lockedRoom = party.lockedMatchId
         ? existingRooms.find((candidate) => (
             candidate.id === party.lockedMatchId
@@ -2067,6 +2140,7 @@ export class MatchmakingService {
 
   recoverForStartup(recoverDemos: () => Promise<void>): Promise<void> {
     this.startupRecoveryPending = true;
+    this.retentionStartupRecovered = false;
     const stages = [() => this.discardInterruptedMatchResults(), recoverDemos, () => this.recoverCompletedMatches(),
       () => this.recoverInterruptedMatches(), () => this.resumePendingTimeouts()];
     let nextStage = 0;
@@ -2082,6 +2156,8 @@ export class MatchmakingService {
       this.startupRecoveryPending = false;
       try { await this.emitOccupancyUpdated(); }
       catch (error) { this.startupRecoveryPending = true; throw error; }
+      this.retentionStartupRecovered = true;
+      this.retentionScheduler?.request();
     })());
     return run().catch(error => {
       this.scheduleStaleCompensationRetry("startup-recovery", "Startup recovery", run);
@@ -2152,17 +2228,28 @@ export class MatchmakingService {
         } catch (error) {
           recoveryFailed = true;
           process.stderr.write(`Failed to recover failed match artifacts ${room.id}: ${error instanceof Error ? error.message : String(error)}\\n`);
+          this.scheduleInterruptedMatchRecovery(room.id, room.gameServerAttempt, "Failed match artifacts recovery");
         }
       }
       if (recoveryFailed) process.stderr.write("Some match state requires another recovery attempt\\n");
     });
   }
 
-  private async recoverCommittedMatch(matchId: string): Promise<void> {
+  private recoverCommittedMatch(matchId: string): Promise<void> {
+    const pending = this.committedMatchRecoveries.get(matchId);
+    if (pending) return pending;
+    const recovery = this.performCommittedMatchRecovery(matchId).finally(() => {
+      this.committedMatchRecoveries.delete(matchId);
+    });
+    this.committedMatchRecoveries.set(matchId, recovery);
+    return recovery;
+  }
+
+  private async performCommittedMatchRecovery(matchId: string): Promise<void> {
     const records = this.deps.records;
     if (!records?.readCompletedMatch || this.interruptedMatchIds.has(matchId)) return;
-    if (!await records.readCompletedMatch(matchId)) return;
     const previous = (await this.deps.store.listRooms()).find(entry => entry.id === matchId);
+    if (!previous || !await records.readCompletedMatch(matchId)) return;
     const reconcile = () => this.enqueueMutation(async () => {
       const rooms = await this.deps.store.listRooms();
       const room = rooms.find(candidate => candidate.id === matchId);
@@ -2172,7 +2259,7 @@ export class MatchmakingService {
       return await this.reconcileCommittedMatch(rooms, room, latest) ?? { room, retryRequired: true };
     });
     const incomplete = () => new Error(`Committed match recovery is incomplete: ${matchId}`);
-    if (previous && previous.phase !== "completed") {
+    if (previous.phase !== "completed") {
       if (!this.acceptsServerExitResults(matchId)) return;
       if (this.deps.executor?.prepareMatchDemoSettlement) {
         await this.prepareDemosOutsideMutation(matchId, previous.gameServerAttempt);
@@ -2259,9 +2346,9 @@ export class MatchmakingService {
       this.queueServerExitReport(gameKey, matchId, report, attempt);
     }
     const active = this.serverExitTasks.get(gameKey);
-    if (active) return active;
+    if (active) return active.work;
     const task = this.trackCleanup(this.processServerExit(matchId, this.pendingServerExitReports.get(gameKey)?.value, attempt));
-    this.serverExitTasks.set(gameKey, task);
+    this.serverExitTasks.set(gameKey, { matchId, work: task });
     const clear = () => { this.serverExitTasks.delete(gameKey); };
     void task.then(clear, clear);
     return task;
@@ -2797,7 +2884,7 @@ export class MatchmakingService {
     catch { return { room, retryRequired: true }; }
     const dev = committed.plan.dev === true;
     let roomAfterRollback = room;
-    if (dev && !committed.completionEventPublished) {
+    if (committedMatchNeedsRollback(committed)) {
       try {
         const restored = await this.restoreTerminalMatchDatabase(rooms, room);
         if (!restored) return { room, retryRequired: true };
@@ -2843,6 +2930,7 @@ export class MatchmakingService {
         await this.deps.store.savePendingBackupCleanupMatchIds(pending.filter((id) => id !== room.id));
       }
     }
+    if (!retryRequired) this.retentionScheduler?.request(room.id);
     return { room: repaired.room, retryRequired };
   }
 
@@ -3603,7 +3691,7 @@ export class MatchmakingService {
       const completedAt = committed?.result.completedAt
         ?? (candidate.phase === "completed" ? candidate.terminalStateAt : undefined);
       const completed = !!committed || candidate.phase === "completed";
-      if ((completed && !(Date.parse(completedAt ?? "") < backupTime))
+      if ((completed && !matchCompletedBeforeBackup(completedAt, backupTime))
         || (!completed && candidate.databaseWriteStarted !== false && isServerManagedPhase(candidate.phase))) {
         throw new Error(`Database restore blocked by conflicting match ${candidate.id}`);
       }
@@ -4164,6 +4252,259 @@ export class MatchmakingService {
     });
   }
 
+  private retentionPaused(): boolean {
+    return this.startupRecoveryPending || this.shutdownRequested || this.backgroundTasksStopping;
+  }
+
+  private async readRetentionSnapshot(
+    retention: MatchRetentionPort, observe?: ObserveRetentionBlock,
+  ): Promise<RetentionSnapshot> {
+    const [rooms, parties, outbox, cleanup, demos] = await Promise.all([
+      this.deps.store.listRooms(),
+      this.deps.store.listParties(),
+      this.deps.store.listPendingMatchFailedEvents(),
+      this.deps.store.listPendingBackupCleanupMatchIds(),
+      retention.pendingDemoKeys(),
+    ]).catch(error => { throw new MatchRetentionSnapshotError("Unable to read match retention dependencies", { cause: error }); });
+    const roomsById = new Map<string, MatchRoomRecord>();
+    const duplicates = new Set<string>();
+    for (const room of rooms) {
+      if (roomsById.has(room.id)) duplicates.add(room.id);
+      else roomsById.set(room.id, room);
+    }
+    if (duplicates.size) {
+      for (const id of duplicates) observe?.(id, "room_identity_conflict");
+      throw new MatchRetentionSnapshotError("Duplicate room ID in match retention snapshot");
+    }
+    return {
+      rooms: roomsById,
+      locked: new Set(parties.flatMap(party => party.lockedMatchId ? [party.lockedMatchId] : [])),
+      outbox: new Set(outbox.map(event => event.matchId)),
+      cleanup: new Set(cleanup),
+      demos: new Set(demos),
+    };
+  }
+
+  private async retentionAttemptKeys(id: string, snapshot: RetentionSnapshot): Promise<Set<string>> {
+    const room = snapshot.rooms.get(id);
+    const task = this.matchTasks.get(id);
+    const keys = new Set([id]);
+    for (const attempt of [room?.gameServerAttempt, room?.gameServerRetryFrom, task?.attempt, task?.nextAttempt]) {
+      if (attempt) keys.add(gameServerRecordKey(id, attempt));
+    }
+    if (snapshot.demos.size && ![...keys].some(key => snapshot.demos.has(key))) {
+      for (const key of await this.deps.records?.listGameServerAttemptIds?.(id) ?? []) keys.add(key);
+    }
+    return keys;
+  }
+
+  private hasRetentionWork(id: string, keys: ReadonlySet<string>, room?: MatchRoomRecord): boolean {
+    if (this.matchTasks.has(id) || this.failedMatchCleanups.has(id) || this.serverFailureCleanupReveals.has(id)
+      || this.committedMatchRecoveries.has(id) || [...this.preparationCancellationFailureEvents.values()].includes(id)
+      || [...this.serverExitTasks.values()].some(task => task.matchId === id)
+      || this.staleCompensationAttempts.has("committed-match:" + id)
+      || [...this.staleCompensationAttempts.keys()].some(key => key.startsWith("failed-room:" + id + ":")
+        || key.startsWith("ready-accept:" + id + ":"))) return true;
+    if ([...this.pendingServerExitReports.values(), ...this.pendingShutdownEvidence.values()]
+      .some(checkpoint => checkpoint.matchId === id)) return true;
+    const executor = this.deps.executor;
+    if (executor?.hasPendingServerExitObservation?.(id, room?.gameServerAttempt)
+      || (room?.gameServerRetryFrom && executor?.hasPendingServerExitObservation?.(id, room.gameServerRetryFrom))) return true;
+    return [...keys].some(key => this.pendingTerminalRollbackCheckpoints.has(key)
+      || this.staleCompensationAttempts.has("server-reservation:" + key)
+      || this.staleCompensationAttempts.has("interrupted-recovery:" + key)
+      || this.staleCompensationAttempts.has("server-exit:" + key)
+      || this.staleCompensationAttempts.has("server-exit-report:" + key));
+  }
+
+  private async retentionDependency(
+    id: string, snapshot: RetentionSnapshot, keys: ReadonlySet<string>,
+  ): Promise<string | undefined> {
+    const room = snapshot.rooms.get(id);
+    const demoPending = [...keys].some(key => snapshot.demos.has(key));
+    const workPending = this.hasRetentionWork(id, keys, room);
+    if (snapshot.cleanup.has(id) && !demoPending && !workPending) {
+      if (room?.phase === "completed") this.scheduleCommittedMatchRecoveryRetry(id);
+      else this.scheduleInterruptedMatchRecovery(id, room?.gameServerAttempt, "Retention cleanup index recovery");
+    }
+    if (snapshot.locked.has(id)) return "party_lock";
+    if (snapshot.outbox.has(id)) return "failed_event_outbox";
+    if (demoPending) return "demo_job";
+    if (workPending) return "match_work";
+    const backup = this.deps.databaseBackup;
+    if (backup && (!backup.exists || await backup.exists(id))) return "database_backup";
+    if (snapshot.cleanup.has(id)) return room ? "cleanup_index" : "orphaned_cleanup_index";
+    return undefined;
+  }
+
+  private async oldestRetentionBackupTime(snapshot: RetentionSnapshot): Promise<number | undefined> {
+    const backup = this.deps.databaseBackup;
+    if (!backup) return undefined;
+
+    let oldest: number | undefined;
+    for (const room of snapshot.rooms.values()) {
+      if (room.databaseWriteStarted === false) continue;
+      if (room.phase === "completed" && !this.interruptedMatchIds.has(room.id)) {
+        try {
+          const committed = await this.deps.records?.readCompletedMatch(room.id);
+          if (committed?.plan.id === room.id && (committed.plan.dev === true) === (room.dev === true)
+            && !committedMatchNeedsRollback(committed)) continue;
+        } catch (error) {
+          if (isRetentionSqliteError(error)) throw error;
+        }
+      }
+      if (await backup.exists?.(room.id) === false) {
+        if (this.matchTasks.has(room.id)) return NaN;
+        continue;
+      }
+      const time = Date.parse(await backup.createdAt?.(room.id) ?? "");
+      if (!Number.isFinite(time)) return NaN;
+      oldest = Math.min(oldest ?? time, time);
+    }
+    return oldest;
+  }
+
+  private async roomSettlementBlock(
+    room: MatchRoomRecord, oldestBackupTime: () => Promise<number | undefined>,
+  ): Promise<string | undefined> {
+    const committed = await this.deps.records?.readCompletedMatch(room.id);
+    if (committed && (committed.plan.id !== room.id || (committed.plan.dev === true) !== (room.dev === true))) {
+      return "completed_identity_conflict";
+    }
+    if (room.phase === "failed" && committed) {
+      this.scheduleCommittedMatchRecoveryRetry(room.id);
+      return "completed_recovery";
+    }
+    if (room.phase === "completed" && !committed?.completionEventPublished) {
+      if (committed) this.scheduleCommittedMatchRecoveryRetry(room.id);
+      return committed ? "completion_event_pending" : "completed_authority_missing";
+    }
+
+    const policies = this.deps.playerPolicies;
+    const outcome = committed ? this.completedPolicyOutcome(room.id, committed) : this.failedPolicyOutcome(room);
+    const hasReceipt = policies.hasReceipt(room.id);
+    if (hasReceipt && !policies.hasMatchingReceipt(outcome)) return "policy_receipt_conflict";
+    if (!hasReceipt && requiresPolicyReceipt(outcome.outcome, outcome.dev, !!outcome.context, outcome.failureCause)) {
+      if (committed) this.scheduleCommittedMatchRecoveryRetry(room.id);
+      else this.scheduleInterruptedMatchRecovery(room.id, room.gameServerAttempt, "Missing player policy receipt");
+      return "policy_receipt_pending";
+    }
+    if (committed) {
+      let backupTime: number | undefined;
+      try { backupTime = await oldestBackupTime(); }
+      catch (error) {
+        if (isRetentionSqliteError(error)) throw error;
+        return "dependency_read_failed";
+      }
+      if (backupTime !== undefined && !matchCompletedBeforeBackup(committed.result.completedAt, backupTime)) {
+        return Number.isNaN(backupTime) ? "invalid_restore_backup_time" : "database_restore_protection";
+      }
+    }
+    return undefined;
+  }
+
+  private async saveRetentionRooms(rooms: MatchRoomRecord[], beforeReplace?: () => void): Promise<void> {
+    this.retentionRoomsNeedSync = true;
+    await this.deps.store.saveRooms(rooms, { durable: true, beforeReplace: () => {
+      if (this.retentionPaused()) throw new Error("Match retention paused");
+      beforeReplace?.();
+    } }).catch(error => {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new MatchRetentionSnapshotError("Unable to sync match retention rooms: " + reason, { cause: error });
+    });
+    this.retentionRoomsNeedSync = false;
+  }
+
+  private pruneSettledRooms(matchId?: string, observe?: ObserveRetentionBlock): Promise<void> {
+    return this.enqueueMutation(async () => {
+      const retention = this.deps.retention;
+      if (!retention || this.retentionPaused()) return;
+      const snapshot = await this.readRetentionSnapshot(retention, observe);
+      const cutoff = Date.parse(this.now()) - TERMINAL_ROOM_MEMORY_TTL_MS;
+      const candidates = new Map<string, ReadonlySet<string>>();
+      let backupTime: Promise<number | undefined> | undefined;
+      const oldestBackupTime = () => backupTime ??= this.oldestRetentionBackupTime(snapshot);
+      for (const room of snapshot.rooms.values()) {
+        if ((matchId !== undefined && room.id !== matchId) || !isTerminalMatchPhase(room.phase)) continue;
+        const terminalTime = room.terminalStateAt ?? room.createdAt;
+        const time = Date.parse(terminalTime);
+        if (!Number.isFinite(time)) { observe?.(room.id, "invalid_terminal_time", terminalTime); continue; }
+        if (time >= cutoff) continue;
+        const keys = await this.checkRetentionDependencies(room.id, snapshot, observe);
+        if (!keys) continue;
+        let reason: string | undefined;
+        try { reason = await this.roomSettlementBlock(room, oldestBackupTime); }
+        catch (error) {
+          if (isRetentionSqliteError(error)) throw error;
+          reason = "settlement_read_failed";
+        }
+        if (reason) observe?.(room.id, reason, terminalTime);
+        else candidates.set(room.id, keys);
+      }
+      if (this.retentionPaused()) return;
+      for (const [id, keys] of candidates) {
+        if (this.hasRetentionWork(id, keys, snapshot.rooms.get(id))) {
+          observe?.(id, "match_work", snapshot.rooms.get(id)?.terminalStateAt);
+          candidates.delete(id);
+        }
+      }
+      if (candidates.size || this.retentionRoomsNeedSync) {
+        await this.saveRetentionRooms([...snapshot.rooms.values()].filter(room => !candidates.has(room.id)), () => {
+          for (const [id, keys] of candidates) {
+            if (this.hasRetentionWork(id, keys, snapshot.rooms.get(id))) {
+              throw new Error("Match work started before retention room replacement");
+            }
+          }
+        });
+      }
+    });
+  }
+
+  private async checkRetentionDependencies(
+    id: string, snapshot: RetentionSnapshot, observe?: ObserveRetentionBlock,
+  ): Promise<ReadonlySet<string> | undefined> {
+    let reason: string | undefined;
+    try {
+      const keys = await this.retentionAttemptKeys(id, snapshot);
+      reason = await this.retentionDependency(id, snapshot, keys);
+      if (!reason) return keys;
+    } catch { reason = "dependency_read_failed"; }
+    observe?.(id, reason, snapshot.rooms.get(id)?.terminalStateAt);
+    return undefined;
+  }
+
+  private sweepRetentionBatch(keys: readonly RetentionKey[], observe?: ObserveRetentionBlock): Promise<RetentionCounts> {
+    return this.enqueueMutation(async () => {
+      const retention = this.deps.retention;
+      if (!retention || this.retentionPaused()) return { receipts: 0, dev: 0 };
+      const snapshot = await this.readRetentionSnapshot(retention, observe);
+      const protectedIds = new Set<string>();
+      const checked = new Map<string, ReadonlySet<string>>();
+      for (const id of new Set(keys.map(key => key.id))) {
+        const room = snapshot.rooms.get(id);
+        if (room) {
+          protectedIds.add(id);
+          observe?.(id, "retained_room", room.terminalStateAt);
+          continue;
+        }
+        const gameKeys = await this.checkRetentionDependencies(id, snapshot, observe);
+        if (gameKeys) checked.set(id, gameKeys);
+        else protectedIds.add(id);
+      }
+      if (this.retentionPaused()) return { receipts: 0, dev: 0 };
+      if (checked.size && this.retentionRoomsNeedSync) await this.saveRetentionRooms([...snapshot.rooms.values()]);
+      if (this.retentionPaused()) return { receipts: 0, dev: 0 };
+      for (const [id, gameKeys] of checked) {
+        if (this.hasRetentionWork(id, gameKeys)) {
+          protectedIds.add(id);
+          observe?.(id, "match_work");
+        }
+      }
+      if (!keys.some(key => !protectedIds.has(key.id))) return { receipts: 0, dev: 0 };
+      return retention.deleteBatch(keys, protectedIds, (key, reason) => observe?.(key.id, reason));
+    });
+  }
+
   private pruneTerminalRooms(
     rooms: MatchRoomRecord[],
     parties: PartyRecord[] = [],
@@ -4177,7 +4518,7 @@ export class MatchmakingService {
     );
     return rooms.filter((room) => {
       if (!isTerminalMatchPhase(room.phase)) return true;
-      if (room.dev !== true && room.matchPolicy && !this.deps.playerPolicies.hasReceipt(room.id)) return true;
+      if (this.requiresRoomPolicyReceipt(room) && !this.deps.playerPolicies.hasReceipt(room.id)) return true;
       if (lockedMatchIds.has(room.id) || pendingCleanupMatchIds.has(room.id)) return true;
       const roomTime = Date.parse(room.terminalStateAt ?? room.createdAt);
       return !Number.isFinite(roomTime) || roomTime >= cutoff;
@@ -4363,6 +4704,7 @@ export class MatchmakingService {
     try {
       await this.deps.store.acknowledgeMatchFailedEvent(eventId);
       this.failedMatchCleanups.get(matchId)?.completed.add("event");
+      this.retentionScheduler?.request(matchId);
     } catch (error) {
       this.schedulePendingFailedEventRetry();
       throw error;
@@ -4520,6 +4862,7 @@ export class MatchmakingService {
         if (this.failedMatchCleanups.get(roomId) === progress) {
           this.clearFailedMatchCleanupTimer(roomId);
           this.failedMatchCleanups.delete(roomId);
+          this.retentionScheduler?.request(roomId);
         }
       } catch (error) {
         process.stderr.write(`Match cleanup failed for ${roomId}: ${String(error)}\\n`);

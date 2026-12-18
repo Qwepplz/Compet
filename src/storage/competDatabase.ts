@@ -177,12 +177,15 @@ function isFatalMaintenanceReport(report: MaintenanceReport): boolean {
   return report.issues.some((issue) => fatalCodes.has(issue.code));
 }
 
-export async function createSqliteMaintenanceBackup(database: DatabaseSync, backupDir: string): Promise<string> {
+export async function createSqliteMaintenanceBackup(
+  database: DatabaseSync, backupDir: string, onAllocate?: (filePath: string) => void,
+): Promise<string> {
   await mkdir(backupDir, { recursive: true });
   const backupPath = path.join(
     backupDir,
     `compet-maintenance-${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID()}.sqlite3`,
   );
+  onAllocate?.(backupPath);
   try {
     await backup(database, backupPath);
     return backupPath;
@@ -216,7 +219,7 @@ export async function pruneSqliteMaintenanceBackups(backupDir: string): Promise<
   for (const backupFile of backups.slice(2)) await removeDatabaseFiles(backupFile.filePath);
 }
 
-async function removeDatabaseFiles(filePath: string): Promise<void> {
+export async function removeDatabaseFiles(filePath: string): Promise<void> {
   await Promise.all([
     rm(filePath, { force: true }),
     rm(`${filePath}-wal`, { force: true }),

@@ -33,6 +33,10 @@ import { RealtimeEventBus } from "../realtime/eventBus.js";
 import { MatchRecordStore } from "../records/matchRecordStore.js";
 import { PlayerMatchPolicyStore } from "../matchmaking/playerMatchPolicyStore.js";
 import { openCompetDatabase } from "../storage/competDatabase.js";
+import {
+  createMatchRetentionBackupGate, deleteRetentionBatch, isFatalMatchRetentionError,
+  readRetentionPage, readRetentionUpperBound,
+} from "../storage/matchRetention.js";
 import { ensureServerCertificate } from "../tls/certificateService.js";
 import { writeActivityLog } from "./activityLogger.js";
 import { createServer } from "./createServer.js";
@@ -43,6 +47,7 @@ export interface Runtime {
   close(reason: string): Promise<ServiceShutdownSummary>;
   /** First startup recovery attempt; failures remain observable while background retries continue. */
   recovery: Promise<void>;
+  retentionFailure: Promise<never>;
   accounts: AccountService;
   sessions: SessionService;
   auth: AuthService;
@@ -59,7 +64,7 @@ async function retryGameServerShutdown<T>(shutdown: () => Promise<T>): Promise<T
     try {
       return await shutdown();
     } catch (error) {
-      if (!(error instanceof GameServerShutdownRetryError)) throw error;
+      if (!(error instanceof GameServerShutdownRetryError) || isFatalMatchRetentionError(error)) throw error;
       if (attempt === 1) console.error("Waiting to finish game server shutdown", error);
       await delay(1000);
     }
@@ -91,7 +96,12 @@ export async function createRuntime(config: ServerConfig, layout?: ServerLayout)
   });
 
   let demos: MatchDemoLifecycle | undefined;
+  let stopMatchmaking: (() => Promise<void>) | undefined;
   try {
+    const ensureRetentionBackup = createMatchRetentionBackupGate(database, path.join(recordsDir, "sqlite-backups"));
+    let onRetentionFatal!: (error: unknown) => void;
+    const retentionFailure = new Promise<never>((_, reject) => { onRetentionFatal = reject; });
+    void retentionFailure.catch(() => undefined);
     const certificate = await ensureServerCertificate(path.join(config.dataDir, "certs"));
     const accounts = new AccountService(new AccountRepository(database));
     const sessions = new SessionService(
@@ -164,6 +174,16 @@ export async function createRuntime(config: ServerConfig, layout?: ServerLayout)
     const matchmakingService = new MatchmakingService({
       playerPolicies: new PlayerMatchPolicyStore(database),
       hasPendingDemoJobs: async () => (await demos!.pendingMatchIds()).length > 0,
+      retention: {
+        pendingDemoKeys: () => demos!.pendingMatchIds(),
+        deleteBatch: (keys, protectedIds, reportIssue) => deleteRetentionBatch(database, keys, protectedIds, reportIssue),
+        schedule: {
+          ensureBackup: ensureRetentionBackup,
+          readUpperBound: kind => readRetentionUpperBound(database, kind),
+          readPage: (kind, after, limit, through) => readRetentionPage(database, kind, after, limit, through),
+          onFatal: onRetentionFatal,
+        },
+      },
       store: matchmakingStore,
       accounts,
       friends,
@@ -182,6 +202,7 @@ export async function createRuntime(config: ServerConfig, layout?: ServerLayout)
       },
     });
     matchmaking = matchmakingService;
+    stopMatchmaking = () => matchmakingService.stopBackgroundTasks();
     const offlineCleanupScheduler = createOfflineCleanupScheduler({
       presence,
       matchmaking: {
@@ -263,8 +284,9 @@ export async function createRuntime(config: ServerConfig, layout?: ServerLayout)
       await demos!.recover(managedAttempts);
     });
     void recovery.catch(error => process.stderr.write("Startup match recovery failed: " + String(error) + "\n"));
-    return { app, close, recovery, accounts, sessions, auth, friends, matchmaking: matchmakingService, events, records };
+    return { app, close, recovery, retentionFailure, accounts, sessions, auth, friends, matchmaking: matchmakingService, events, records };
   } catch (error) {
+    await stopMatchmaking?.().catch(cleanup => process.stderr.write("Matchmaking close failed: " + String(cleanup) + "\n"));
     await demos?.close().catch(cleanup => process.stderr.write("Demo close failed: " + String(cleanup) + "\n"));
     if (database.isOpen) database.close();
     throw error;

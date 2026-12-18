@@ -31,6 +31,11 @@ async function runServerRuntime(config: ServerConfig, layout?: ServerLayout): Pr
       signals: ["SIGINT", "SIGTERM"],
       onError: error => console.error("Graceful shutdown failed", error),
     });
+    void runtime.retentionFailure.catch(error => {
+      process.exitCode = 1;
+      console.error("Fatal SQLite match retention failure", error);
+      return shutdown!.request("sqlite_match_retention_failed");
+    }).catch(() => undefined);
     const address = await runtime.app.listen({ host: config.host, port: config.port });
     if (!shutdownRequested) console.log(`Compet server listening at ${address}`);
   } catch (error) {

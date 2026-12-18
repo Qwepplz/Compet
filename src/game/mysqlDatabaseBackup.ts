@@ -81,7 +81,13 @@ export class MysqlDatabaseBackup {
   }
 
   async exists(matchId: string): Promise<boolean> {
-    return existsSync(mysqlBackupFilePath(this.options.backupDir, matchId));
+    try {
+      await stat(mysqlBackupFilePath(this.options.backupDir, matchId));
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw error;
+    }
   }
 
   async discard(matchId: string): Promise<void> {
